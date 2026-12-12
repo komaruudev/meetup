@@ -1,0 +1,856 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::diarization::{DialogueSegment, TimedWord};
+use crate::error::AppResult;
+use crate::hardware::DevicePreference;
+use crate::vocabulary::{default_profiles, VocabEntry, VocabProfile};
+
+/// Decoding strategy preference.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum DecodeMode {
+    #[default]
+    Greedy,
+    BeamSearch,
+}
+
+/// Application settings persisted locally in SQLite.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AppSettings {
+    pub models_dir: String,
+    pub active_asr_model: Option<String>,
+    pub active_vad_model: Option<String>,
+    pub active_diarize_model: Option<String>,
+    pub ffmpeg_path: Option<String>,
+    pub diarization_enabled: bool,
+    /// `None` = auto, `Some(2..=10)` = speaker count hint.
+    pub speaker_count_hint: Option<u32>,
+    pub device_preference: DevicePreference,
+    pub cpu_threads: u32,
+    pub unload_vram_after_run: bool,
+    pub language: String,
+    pub vad_threshold: f32,
+    pub decode_mode: DecodeMode,
+    pub vocab_boost_strength: f32,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        let default_threads =
+            std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+        Self {
+            models_dir: String::new(),
+            active_asr_model: None,
+            active_vad_model: None,
+            active_diarize_model: None,
+            ffmpeg_path: None,
+            diarization_enabled: true,
+            speaker_count_hint: None,
+            device_preference: DevicePreference::Auto,
+            cpu_threads: u32::try_from(default_threads.clamp(1, 16)).unwrap_or(4),
+            unload_vram_after_run: true,
+            language: "auto".to_string(),
+            vad_threshold: 0.48,
+            decode_mode: DecodeMode::Greedy,
+            vocab_boost_strength: 0.65,
+        }
+    }
+}
+
+/// Summary row for the recent meetups list.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSummary {
+    pub id: String,
+    pub title: String,
+    pub media_path: String,
+    pub duration_ms: i64,
+    pub language: Option<String>,
+    pub model_name: Option<String>,
+    pub device_label: Option<String>,
+    pub segment_count: i64,
+    pub speaker_count: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Custom speaker display label and soft pastel palette index.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeakerMeta {
+    pub speaker_id: i32,
+    pub display_name: String,
+    pub color_index: i32,
+}
+
+/// Complete loaded meetup project with speakers and time-synced dialogue segments.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectDetail {
+    pub summary: ProjectSummary,
+    pub speakers: Vec<SpeakerMeta>,
+    pub segments: Vec<DialogueSegment>,
+}
+
+/// Cross-project FTS5 search hit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchHit {
+    pub project_id: String,
+    pub project_title: String,
+    pub segment_id: String,
+    pub speaker_id: i32,
+    pub start_ms: i64,
+    pub snippet: String,
+}
+
+/// Local SQLite storage handle (`rusqlite` bundled + WAL + FTS5).
+#[derive(Debug, Clone)]
+pub struct Storage {
+    db_path: PathBuf,
+    default_models_dir: PathBuf,
+}
+
+impl Storage {
+    /// Open or initialize the SQLite database at `db_path` and apply migrations.
+    ///
+    /// # Errors
+    /// Returns [`crate::error::MeetupError::Database`] if schema creation fails.
+    pub fn open(
+        db_path: impl AsRef<Path>,
+        default_models_dir: impl AsRef<Path>,
+    ) -> AppResult<Self> {
+        let db_path = db_path.as_ref().to_path_buf();
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let default_models_dir = default_models_dir.as_ref().to_path_buf();
+        std::fs::create_dir_all(&default_models_dir)?;
+
+        let storage = Self {
+            db_path,
+            default_models_dir,
+        };
+        storage.init_schema()?;
+        storage.seed_defaults()?;
+        Ok(storage)
+    }
+
+    fn connect(&self) -> AppResult<Connection> {
+        let conn = Connection::open(&self.db_path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        Ok(conn)
+    }
+
+    fn init_schema(&self) -> AppResult<()> {
+        let conn = self.connect()?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS projects (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                media_path TEXT NOT NULL,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                language TEXT,
+                model_name TEXT,
+                device_label TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS speakers (
+                project_id TEXT NOT NULL,
+                speaker_id INTEGER NOT NULL,
+                display_name TEXT NOT NULL,
+                color_index INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (project_id, speaker_id),
+                FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS segments (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                seq_index INTEGER NOT NULL,
+                speaker_id INTEGER NOT NULL,
+                start_ms INTEGER NOT NULL,
+                end_ms INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                words_json TEXT NOT NULL,
+                FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_segments_project_seq
+                ON segments (project_id, seq_index);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS segments_fts USING fts5(
+                project_id UNINDEXED,
+                segment_id UNINDEXED,
+                text,
+                tokenize = 'unicode61'
+            );
+
+            CREATE TABLE IF NOT EXISTS vocab_profiles (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 0,
+                entries_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL
+            );",
+        )?;
+        Ok(())
+    }
+
+    fn seed_defaults(&self) -> AppResult<()> {
+        let conn = self.connect()?;
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM vocab_profiles", [], |row| row.get(0))?;
+        if count == 0 {
+            let now = Utc::now().timestamp();
+            for profile in default_profiles(now) {
+                let entries_json = serde_json::to_string(&profile.entries)?;
+                conn.execute(
+                    "INSERT INTO vocab_profiles (id, name, enabled, entries_json, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        profile.id,
+                        profile.name,
+                        i32::from(profile.enabled),
+                        entries_json,
+                        profile.updated_at,
+                    ],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Load application settings, filling `models_dir` with the app-data default if empty.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite or JSON deserialization fails.
+    pub fn load_settings(&self) -> AppResult<AppSettings> {
+        let conn = self.connect()?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = 'app_settings'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        let mut settings = match raw {
+            Some(json) => serde_json::from_str::<AppSettings>(&json).unwrap_or_default(),
+            None => AppSettings::default(),
+        };
+
+        if settings.models_dir.trim().is_empty() {
+            settings.models_dir = self.default_models_dir.to_string_lossy().into_owned();
+        }
+        Ok(settings)
+    }
+
+    /// Persist application settings.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite or JSON serialization fails.
+    pub fn save_settings(&self, settings: &AppSettings) -> AppResult<()> {
+        let conn = self.connect()?;
+        let json = serde_json::to_string(settings)?;
+        conn.execute(
+            "INSERT INTO settings (key, value_json) VALUES ('app_settings', ?1)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+            params![json],
+        )?;
+        Ok(())
+    }
+
+    /// Create or refresh a meetup project record for a local video/audio file.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite insertion fails.
+    pub fn create_project(
+        &self,
+        title: &str,
+        media_path: &str,
+        duration_ms: i64,
+        language: Option<&str>,
+        model_name: Option<&str>,
+        device_label: Option<&str>,
+    ) -> AppResult<ProjectSummary> {
+        let conn = self.connect()?;
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "INSERT INTO projects (id, title, media_path, duration_ms, language, model_name, device_label, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                id,
+                title,
+                media_path,
+                duration_ms,
+                language,
+                model_name,
+                device_label,
+                now,
+                now
+            ],
+        )?;
+
+        Ok(ProjectSummary {
+            id,
+            title: title.to_string(),
+            media_path: media_path.to_string(),
+            duration_ms,
+            language: language.map(str::to_string),
+            model_name: model_name.map(str::to_string),
+            device_label: device_label.map(str::to_string),
+            segment_count: 0,
+            speaker_count: 0,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    /// Update metadata of an existing project (duration, language, model, device).
+    ///
+    /// # Errors
+    /// Returns an error if the update query fails.
+    pub fn update_project_meta(
+        &self,
+        project_id: &str,
+        duration_ms: Option<i64>,
+        language: Option<&str>,
+        model_name: Option<&str>,
+        device_label: Option<&str>,
+    ) -> AppResult<()> {
+        let conn = self.connect()?;
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "UPDATE projects
+             SET duration_ms = COALESCE(?2, duration_ms),
+                 language = COALESCE(?3, language),
+                 model_name = COALESCE(?4, model_name),
+                 device_label = COALESCE(?5, device_label),
+                 updated_at = ?6
+             WHERE id = ?1",
+            params![
+                project_id,
+                duration_ms,
+                language,
+                model_name,
+                device_label,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Replace all transcript segments for a project and sync FTS5 + default speaker labels.
+    ///
+    /// # Errors
+    /// Returns an error if the transaction fails.
+    pub fn save_project_segments(
+        &self,
+        project_id: &str,
+        segments: &[DialogueSegment],
+    ) -> AppResult<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+
+        tx.execute(
+            "DELETE FROM segments WHERE project_id = ?1",
+            params![project_id],
+        )?;
+        tx.execute(
+            "DELETE FROM segments_fts WHERE project_id = ?1",
+            params![project_id],
+        )?;
+
+        let mut seen_speakers: Vec<i32> = Vec::new();
+        {
+            let mut insert_seg = tx.prepare(
+                "INSERT INTO segments (id, project_id, seq_index, speaker_id, start_ms, end_ms, text, words_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            let mut insert_fts = tx.prepare(
+                "INSERT INTO segments_fts (project_id, segment_id, text) VALUES (?1, ?2, ?3)",
+            )?;
+
+            for (idx, seg) in segments.iter().enumerate() {
+                let seq = i64::try_from(idx).unwrap_or(0);
+                let words_json = serde_json::to_string(&seg.words)?;
+                insert_seg.execute(params![
+                    seg.id,
+                    project_id,
+                    seq,
+                    seg.speaker_id,
+                    seg.start_ms,
+                    seg.end_ms,
+                    seg.text,
+                    words_json,
+                ])?;
+                insert_fts.execute(params![project_id, seg.id, seg.text])?;
+                if !seen_speakers.contains(&seg.speaker_id) {
+                    seen_speakers.push(seg.speaker_id);
+                }
+            }
+        }
+
+        seen_speakers.sort_unstable();
+        for (color_idx, speaker_id) in seen_speakers.into_iter().enumerate() {
+            let label = format!("спикер {speaker_id}");
+            let color = i32::try_from(color_idx % 6).unwrap_or(0);
+            tx.execute(
+                "INSERT OR IGNORE INTO speakers (project_id, speaker_id, display_name, color_index)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![project_id, speaker_id, label, color],
+            )?;
+        }
+
+        let now = Utc::now().timestamp();
+        tx.execute(
+            "UPDATE projects SET updated_at = ?2 WHERE id = ?1",
+            params![project_id, now],
+        )?;
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// List recent meetup projects ordered by latest update.
+    ///
+    /// # Errors
+    /// Returns an error if the query fails.
+    pub fn list_projects(&self) -> AppResult<Vec<ProjectSummary>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT p.id, p.title, p.media_path, p.duration_ms, p.language, p.model_name,
+                    p.device_label, p.created_at, p.updated_at,
+                    (SELECT COUNT(*) FROM segments s WHERE s.project_id = p.id) AS seg_count,
+                    (SELECT COUNT(*) FROM speakers sp WHERE sp.project_id = p.id) AS spk_count
+             FROM projects p
+             ORDER BY p.updated_at DESC",
+        )?;
+
+        let rows = stmt.query_map([], |row| {
+            Ok(ProjectSummary {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                media_path: row.get(2)?,
+                duration_ms: row.get(3)?,
+                language: row.get(4)?,
+                model_name: row.get(5)?,
+                device_label: row.get(6)?,
+                created_at: row.get(7)?,
+                updated_at: row.get(8)?,
+                segment_count: row.get(9)?,
+                speaker_count: row.get(10)?,
+            })
+        })?;
+
+        let mut projects = Vec::new();
+        for row in rows {
+            projects.push(row?);
+        }
+        Ok(projects)
+    }
+
+    /// Fetch a complete meetup project with speakers and time-synced segments.
+    ///
+    /// # Errors
+    /// Returns an error if the database query or JSON parsing fails.
+    pub fn get_project(&self, project_id: &str) -> AppResult<Option<ProjectDetail>> {
+        let conn = self.connect()?;
+        let summary = conn
+            .query_row(
+                "SELECT p.id, p.title, p.media_path, p.duration_ms, p.language, p.model_name,
+                        p.device_label, p.created_at, p.updated_at,
+                        (SELECT COUNT(*) FROM segments s WHERE s.project_id = p.id) AS seg_count,
+                        (SELECT COUNT(*) FROM speakers sp WHERE sp.project_id = p.id) AS spk_count
+                 FROM projects p
+                 WHERE p.id = ?1",
+                params![project_id],
+                |row| {
+                    Ok(ProjectSummary {
+                        id: row.get(0)?,
+                        title: row.get(1)?,
+                        media_path: row.get(2)?,
+                        duration_ms: row.get(3)?,
+                        language: row.get(4)?,
+                        model_name: row.get(5)?,
+                        device_label: row.get(6)?,
+                        created_at: row.get(7)?,
+                        updated_at: row.get(8)?,
+                        segment_count: row.get(9)?,
+                        speaker_count: row.get(10)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        let Some(summary) = summary else {
+            return Ok(None);
+        };
+
+        let mut spk_stmt = conn.prepare(
+            "SELECT speaker_id, display_name, color_index
+             FROM speakers
+             WHERE project_id = ?1
+             ORDER BY speaker_id ASC",
+        )?;
+        let speakers: Vec<SpeakerMeta> = spk_stmt
+            .query_map(params![project_id], |row| {
+                Ok(SpeakerMeta {
+                    speaker_id: row.get(0)?,
+                    display_name: row.get(1)?,
+                    color_index: row.get(2)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+
+        let mut seg_stmt = conn.prepare(
+            "SELECT id, speaker_id, start_ms, end_ms, text, words_json
+             FROM segments
+             WHERE project_id = ?1
+             ORDER BY seq_index ASC",
+        )?;
+        let raw_segments = seg_stmt.query_map(params![project_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i32>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })?;
+
+        let mut segments =
+            Vec::with_capacity(usize::try_from(summary.segment_count.max(0)).unwrap_or(0));
+        for row in raw_segments {
+            let (id, speaker_id, start_ms, end_ms, text, words_json) = row?;
+            let words: Vec<TimedWord> = serde_json::from_str(&words_json).unwrap_or_default();
+            segments.push(DialogueSegment {
+                id,
+                speaker_id,
+                start_ms,
+                end_ms,
+                text,
+                words,
+            });
+        }
+
+        Ok(Some(ProjectDetail {
+            summary,
+            speakers,
+            segments,
+        }))
+    }
+
+    /// Rename a speaker inside a meetup project (e.g. `спикер 1` -> `Алексей`).
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite update fails.
+    pub fn rename_speaker(
+        &self,
+        project_id: &str,
+        speaker_id: i32,
+        display_name: &str,
+    ) -> AppResult<()> {
+        let conn = self.connect()?;
+        let trimmed = display_name.trim();
+        let final_name = if trimmed.is_empty() {
+            format!("спикер {speaker_id}")
+        } else {
+            trimmed.to_string()
+        };
+        let color = (speaker_id - 1).rem_euclid(6);
+        conn.execute(
+            "INSERT INTO speakers (project_id, speaker_id, display_name, color_index)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(project_id, speaker_id) DO UPDATE SET display_name = excluded.display_name",
+            params![project_id, speaker_id, final_name, color],
+        )?;
+        Ok(())
+    }
+
+    /// Rename a meetup project title.
+    ///
+    /// # Errors
+    /// Returns an error if the update fails.
+    pub fn rename_project(&self, project_id: &str, title: &str) -> AppResult<()> {
+        let conn = self.connect()?;
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "UPDATE projects SET title = ?2, updated_at = ?3 WHERE id = ?1",
+            params![project_id, title.trim(), now],
+        )?;
+        Ok(())
+    }
+
+    /// Delete a meetup project and its cascaded segments, speakers, and FTS5 rows.
+    ///
+    /// # Errors
+    /// Returns an error if the transaction fails.
+    pub fn delete_project(&self, project_id: &str) -> AppResult<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM segments_fts WHERE project_id = ?1",
+            params![project_id],
+        )?;
+        tx.execute("DELETE FROM projects WHERE id = ?1", params![project_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Full-text search across all stored meetup transcripts using SQLite FTS5.
+    ///
+    /// # Errors
+    /// Returns an error if the FTS5 query fails.
+    pub fn search_transcripts(&self, query: &str, limit: u32) -> AppResult<Vec<SearchHit>> {
+        let fts_query = sanitize_fts_query(query);
+        if fts_query.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT f.project_id, p.title, f.segment_id, s.speaker_id, s.start_ms,
+                    snippet(segments_fts, 2, '«', '»', '…', 18)
+             FROM segments_fts f
+             JOIN segments s ON s.id = f.segment_id
+             JOIN projects p ON p.id = f.project_id
+             WHERE segments_fts MATCH ?1
+             ORDER BY bm25(segments_fts)
+             LIMIT ?2",
+        )?;
+
+        let rows = stmt.query_map(params![fts_query, limit], |row| {
+            Ok(SearchHit {
+                project_id: row.get(0)?,
+                project_title: row.get(1)?,
+                segment_id: row.get(2)?,
+                speaker_id: row.get(3)?,
+                start_ms: row.get(4)?,
+                snippet: row.get(5)?,
+            })
+        })?;
+
+        let mut hits = Vec::new();
+        for row in rows {
+            hits.push(row?);
+        }
+        Ok(hits)
+    }
+
+    /// List all vocabulary profiles.
+    ///
+    /// # Errors
+    /// Returns an error if the query or JSON parsing fails.
+    pub fn list_vocab_profiles(&self) -> AppResult<Vec<VocabProfile>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, enabled, entries_json, updated_at
+             FROM vocab_profiles
+             ORDER BY updated_at DESC, name ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i32>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?;
+
+        let mut profiles = Vec::new();
+        for row in rows {
+            let (id, name, enabled, entries_json, updated_at) = row?;
+            let entries: Vec<VocabEntry> = serde_json::from_str(&entries_json).unwrap_or_default();
+            profiles.push(VocabProfile {
+                id,
+                name,
+                enabled: enabled != 0,
+                entries,
+                updated_at,
+            });
+        }
+        Ok(profiles)
+    }
+
+    /// Create or update a vocabulary profile.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite or JSON serialization fails.
+    pub fn upsert_vocab_profile(&self, profile: &VocabProfile) -> AppResult<VocabProfile> {
+        let conn = self.connect()?;
+        let id = if profile.id.trim().is_empty() {
+            Uuid::new_v4().to_string()
+        } else {
+            profile.id.clone()
+        };
+        let now = Utc::now().timestamp();
+        let entries_json = serde_json::to_string(&profile.entries)?;
+
+        conn.execute(
+            "INSERT INTO vocab_profiles (id, name, enabled, entries_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                enabled = excluded.enabled,
+                entries_json = excluded.entries_json,
+                updated_at = excluded.updated_at",
+            params![
+                id,
+                profile.name.trim(),
+                i32::from(profile.enabled),
+                entries_json,
+                now
+            ],
+        )?;
+
+        Ok(VocabProfile {
+            id,
+            name: profile.name.trim().to_string(),
+            enabled: profile.enabled,
+            entries: profile.entries.clone(),
+            updated_at: now,
+        })
+    }
+
+    /// Delete a vocabulary profile by ID.
+    ///
+    /// # Errors
+    /// Returns an error if deletion fails.
+    pub fn delete_vocab_profile(&self, profile_id: &str) -> AppResult<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "DELETE FROM vocab_profiles WHERE id = ?1",
+            params![profile_id],
+        )?;
+        Ok(())
+    }
+
+    /// Build a speaker ID -> display name lookup map for exporting a project.
+    #[must_use]
+    pub fn speaker_map(speakers: &[SpeakerMeta]) -> HashMap<i32, String> {
+        let mut map = HashMap::with_capacity(speakers.len());
+        for s in speakers {
+            map.insert(s.speaker_id, s.display_name.clone());
+        }
+        map
+    }
+}
+
+/// Convert arbitrary user search text into a safe FTS5 prefix query (`"word1"* "word2"*`).
+fn sanitize_fts_query(raw: &str) -> String {
+    let tokens: Vec<String> = raw
+        .split_whitespace()
+        .map(|part| {
+            part.chars()
+                .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if tokens.is_empty() {
+        return String::new();
+    }
+
+    let mut out = String::with_capacity(raw.len() + tokens.len() * 4);
+    for (idx, tok) in tokens.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        out.push('"');
+        out.push_str(tok);
+        out.push_str("\"*");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_storage_persists_projects_speakers_and_fts5_search(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("meetup.db");
+        let models_dir = dir.path().join("models");
+        let storage = Storage::open(&db_path, &models_dir)?;
+
+        // Seeded default profiles exist
+        let profiles = storage.list_vocab_profiles()?;
+        assert!(profiles.len() >= 3);
+
+        // Create project and save segments
+        let proj = storage.create_project(
+            "Rust Meetup Moscow",
+            "C:\\videos\\rust.mp4",
+            120_000,
+            Some("ru"),
+            Some("orukeet-Q8_0.gguf"),
+            Some("CPU"),
+        )?;
+
+        let segments = vec![
+            DialogueSegment {
+                id: "seg-1".to_string(),
+                speaker_id: 1,
+                start_ms: 0,
+                end_ms: 4_500,
+                text: "Сегодня разберём Tokio и ClickHouse в продакшене.".to_string(),
+                words: vec![],
+            },
+            DialogueSegment {
+                id: "seg-2".to_string(),
+                speaker_id: 2,
+                start_ms: 4_700,
+                end_ms: 8_200,
+                text: "А как borrow checker помогает с памятью?".to_string(),
+                words: vec![],
+            },
+        ];
+        storage.save_project_segments(&proj.id, &segments)?;
+        storage.rename_speaker(&proj.id, 1, "Анна")?;
+
+        let detail = storage
+            .get_project(&proj.id)?
+            .ok_or("project should exist")?;
+        assert_eq!(detail.segments.len(), 2);
+        assert_eq!(detail.speakers[0].display_name, "Анна");
+
+        let hits = storage.search_transcripts("ClickHouse", 10)?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].segment_id, "seg-1");
+
+        // Settings persistence roundtrip
+        let mut settings = storage.load_settings()?;
+        settings.diarization_enabled = false;
+        settings.vocab_boost_strength = 0.9;
+        storage.save_settings(&settings)?;
+        let reloaded = storage.load_settings()?;
+        assert!(!reloaded.diarization_enabled);
+        assert!((reloaded.vocab_boost_strength - 0.9).abs() < 1e-5);
+
+        Ok(())
+    }
+}

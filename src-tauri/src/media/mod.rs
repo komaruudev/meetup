@@ -1,0 +1,371 @@
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::{AppResult, MeetupError};
+
+/// Target sample rate expected by Orukeet, Silero VAD, and Sortformer (16 kHz mono).
+pub const TARGET_SAMPLE_RATE: u32 = 16_000;
+/// Cap pre-allocation to 4 hours of 16 kHz mono audio (~920 MB) to guard against bogus metadata.
+const MAX_PREALLOC_SAMPLES: usize = 16_000 * 60 * 60 * 4;
+/// Windows `CREATE_NO_WINDOW` flag to suppress flashing console windows.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Detection result for local `ffmpeg` and `ffprobe` binaries.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FfmpegStatus {
+    pub found: bool,
+    pub ffmpeg_path: Option<String>,
+    pub ffprobe_path: Option<String>,
+    pub version: Option<String>,
+}
+
+/// Apply platform-specific hidden window flags on Windows.
+fn configure_hidden_command(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
+/// Apply platform-specific hidden window flags to synchronous `std::process::Command`.
+fn configure_hidden_std_command(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
+/// Detect `ffmpeg` (and sibling `ffprobe`) from an optional user-configured path or system `PATH`.
+#[must_use]
+pub fn detect_ffmpeg(custom_path: Option<&str>) -> FfmpegStatus {
+    let candidates = build_ffmpeg_candidates(custom_path);
+
+    for candidate in candidates {
+        let mut cmd = std::process::Command::new(&candidate);
+        cmd.arg("-version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        configure_hidden_std_command(&mut cmd);
+
+        if let Ok(output) = cmd.output() {
+            if output.status.success() {
+                let first_line = String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .next()
+                    .unwrap_or("ffmpeg")
+                    .trim()
+                    .to_string();
+                let ffprobe = resolve_ffprobe_sibling(&candidate);
+                return FfmpegStatus {
+                    found: true,
+                    ffmpeg_path: Some(candidate.to_string_lossy().into_owned()),
+                    ffprobe_path: ffprobe.map(|p| p.to_string_lossy().into_owned()),
+                    version: Some(first_line),
+                };
+            }
+        }
+    }
+
+    FfmpegStatus {
+        found: false,
+        ffmpeg_path: None,
+        ffprobe_path: None,
+        version: None,
+    }
+}
+
+fn build_ffmpeg_candidates(custom_path: Option<&str>) -> Vec<PathBuf> {
+    let mut list = Vec::with_capacity(3);
+    if let Some(custom) = custom_path {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            list.push(PathBuf::from(trimmed));
+        }
+    }
+    #[cfg(windows)]
+    list.push(PathBuf::from("ffmpeg.exe"));
+    list.push(PathBuf::from("ffmpeg"));
+    list
+}
+
+fn resolve_ffprobe_sibling(ffmpeg: &Path) -> Option<PathBuf> {
+    if let Some(parent) = ffmpeg.parent() {
+        if !parent.as_os_str().is_empty() {
+            #[cfg(windows)]
+            let probe = parent.join("ffprobe.exe");
+            #[cfg(not(windows))]
+            let probe = parent.join("ffprobe");
+            if probe.is_file() {
+                return Some(probe);
+            }
+        }
+    }
+    #[cfg(windows)]
+    let fallback = PathBuf::from("ffprobe.exe");
+    #[cfg(not(windows))]
+    let fallback = PathBuf::from("ffprobe");
+
+    let mut cmd = std::process::Command::new(&fallback);
+    cmd.arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    configure_hidden_std_command(&mut cmd);
+    cmd.status()
+        .ok()
+        .filter(std::process::ExitStatus::success)
+        .map(|_| fallback)
+}
+
+/// Probe media container duration in milliseconds via `ffprobe` (hidden process on Windows).
+///
+/// # Errors
+/// Returns [`MeetupError::Media`] if `ffprobe` fails or returns an unparseable duration.
+pub async fn probe_duration_ms(ffprobe_path: &str, media_path: impl AsRef<Path>) -> AppResult<u64> {
+    let mut cmd = Command::new(ffprobe_path);
+    cmd.args([
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+    ])
+    .arg(media_path.as_ref())
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    configure_hidden_command(&mut cmd);
+
+    let output = cmd
+        .output()
+        .await
+        .map_err(|e| MeetupError::Media(format!("не удалось запустить ffprobe: {e}")))?;
+
+    if !output.status.success() {
+        return Err(MeetupError::Media(
+            "ffprobe не смог определить длительность файла".to_string(),
+        ));
+    }
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    let secs: f64 = text
+        .trim()
+        .parse()
+        .map_err(|_| MeetupError::Media(format!("некорректная длительность: {}", text.trim())))?;
+
+    if !secs.is_finite() || secs <= 0.0 {
+        return Err(MeetupError::Media(
+            "файл не содержит допустимой длительности".to_string(),
+        ));
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let ms = (secs * 1000.0).round() as u64;
+    Ok(ms)
+}
+
+/// Extract audio directly from any video/audio container into a pre-allocated 16 kHz mono `Vec<f32>`
+/// by streaming raw `f32le` PCM from `ffmpeg` stdout with zero temporary WAV files on disk.
+///
+/// # Errors
+/// Returns [`MeetupError::Media`] on `ffmpeg` failure or [`MeetupError::Cancelled`] if cancelled.
+pub async fn extract_audio_pcm_16k<F>(
+    ffmpeg_path: &str,
+    media_path: impl AsRef<Path>,
+    estimated_duration_ms: Option<u64>,
+    cancel: &CancellationToken,
+    mut on_progress: F,
+) -> AppResult<Vec<f32>>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    let media_ref = media_path.as_ref();
+    if !media_ref.is_file() {
+        return Err(MeetupError::Media(format!(
+            "файл не найден: {}",
+            media_ref.display()
+        )));
+    }
+
+    let mut cmd = Command::new(ffmpeg_path);
+    cmd.arg("-nostdin")
+        .arg("-hide_banner")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-i")
+        .arg(media_ref)
+        .args([
+            "-vn", "-sn", "-dn", "-ar", "16000", "-ac", "1", "-f", "f32le", "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_hidden_command(&mut cmd);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| MeetupError::Media(format!("не удалось запустить ffmpeg: {e}")))?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| MeetupError::Media("не удалось открыть поток stdout у ffmpeg".into()))?;
+    let mut stderr = child.stderr.take();
+
+    // Drain stderr asynchronously so ffmpeg never blocks on a full stderr pipe.
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(ref mut err_pipe) = stderr {
+            let _ = err_pipe.read_to_end(&mut buf).await;
+        }
+        String::from_utf8_lossy(&buf).trim().to_string()
+    });
+
+    let initial_cap = estimated_duration_ms.map_or(16_000 * 60, |ms| {
+        let est = usize::try_from(ms.saturating_mul(16)).unwrap_or(MAX_PREALLOC_SAMPLES);
+        est.clamp(16_000, MAX_PREALLOC_SAMPLES)
+    });
+    let mut samples = Vec::with_capacity(initial_cap);
+    let mut decoder = F32LeStreamDecoder::default();
+    let mut chunk = vec![0_u8; 64 * 1024];
+    let mut last_emit = Instant::now();
+
+    loop {
+        if cancel.is_cancelled() {
+            let _ = child.kill().await;
+            return Err(MeetupError::Cancelled);
+        }
+
+        let read_len = stdout.read(&mut chunk).await?;
+        if read_len == 0 {
+            break;
+        }
+
+        decoder.push_bytes(&chunk[..read_len], &mut samples);
+
+        if last_emit.elapsed() >= Duration::from_millis(100) {
+            let extracted_ms = (samples.len() as u64) / u64::from(TARGET_SAMPLE_RATE / 1000);
+            on_progress(extracted_ms, estimated_duration_ms);
+            last_emit = Instant::now();
+        }
+    }
+
+    let status = child.wait().await?;
+    let stderr_msg = stderr_task.await.unwrap_or_default();
+
+    if cancel.is_cancelled() {
+        return Err(MeetupError::Cancelled);
+    }
+
+    if !status.success() {
+        let detail = if stderr_msg.is_empty() {
+            format!("ffmpeg завершился с кодом {status}")
+        } else {
+            format!("ffmpeg: {stderr_msg}")
+        };
+        return Err(MeetupError::Media(detail));
+    }
+
+    let extracted_ms = (samples.len() as u64) / u64::from(TARGET_SAMPLE_RATE / 1000);
+    on_progress(extracted_ms, estimated_duration_ms.or(Some(extracted_ms)));
+
+    if samples.is_empty() {
+        return Err(MeetupError::Media(
+            "в файле не обнаружена звуковая дорожка".to_string(),
+        ));
+    }
+
+    Ok(samples)
+}
+
+/// Incremental byte-to-`f32` little-endian stream decoder that preserves 1..3 byte remainders across reads.
+#[derive(Default)]
+struct F32LeStreamDecoder {
+    tail: [u8; 4],
+    tail_len: usize,
+}
+
+impl F32LeStreamDecoder {
+    fn push_bytes(&mut self, mut input: &[u8], out: &mut Vec<f32>) {
+        if self.tail_len > 0 {
+            let need = 4 - self.tail_len;
+            if input.len() < need {
+                self.tail[self.tail_len..self.tail_len + input.len()].copy_from_slice(input);
+                self.tail_len += input.len();
+                return;
+            }
+            self.tail[self.tail_len..4].copy_from_slice(&input[..need]);
+            out.push(sanitize_sample(f32::from_le_bytes(self.tail)));
+            self.tail_len = 0;
+            input = &input[need..];
+        }
+
+        let mut chunks = input.chunks_exact(4);
+        for frame in &mut chunks {
+            let bytes = [frame[0], frame[1], frame[2], frame[3]];
+            out.push(sanitize_sample(f32::from_le_bytes(bytes)));
+        }
+
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            self.tail[..rem.len()].copy_from_slice(rem);
+            self.tail_len = rem.len();
+        }
+    }
+}
+
+#[inline]
+fn sanitize_sample(sample: f32) -> f32 {
+    if sample.is_finite() {
+        sample.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f32le_decoder_handles_unaligned_chunk_boundaries() {
+        let expected = [0.25_f32, -0.5_f32, 0.75_f32, 0.0_f32, 1.0_f32];
+        let mut raw = Vec::with_capacity(expected.len() * 4);
+        for val in expected {
+            raw.extend_from_slice(&val.to_le_bytes());
+        }
+
+        let mut decoder = F32LeStreamDecoder::default();
+        let mut out = Vec::with_capacity(expected.len());
+
+        // Split deliberately across awkward 3-byte, 2-byte, 5-byte boundaries.
+        decoder.push_bytes(&raw[0..3], &mut out);
+        decoder.push_bytes(&raw[3..5], &mut out);
+        decoder.push_bytes(&raw[5..10], &mut out);
+        decoder.push_bytes(&raw[10..], &mut out);
+
+        assert_eq!(out.len(), expected.len());
+        for (a, b) in out.iter().zip(expected.iter()) {
+            assert!((a - b).abs() < 1e-6);
+        }
+    }
+}

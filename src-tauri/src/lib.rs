@@ -1,0 +1,119 @@
+pub mod commands;
+pub mod diarization;
+pub mod engine;
+pub mod error;
+pub mod export;
+pub mod hardware;
+pub mod media;
+pub mod models;
+pub mod storage;
+pub mod vocabulary;
+
+use anyhow::Context;
+use tauri::Manager;
+
+use crate::commands::AppState;
+use crate::engine::EngineHandle;
+use crate::storage::Storage;
+
+/// Configure native OS window vibrancy (Acrylic / Mica on Windows 10/11, Vibrancy on macOS)
+/// with graceful fallback when DWM composition is unavailable.
+fn apply_window_vibrancy(window: &tauri::WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        // Prefer Acrylic for the calm frosted-glass translucency; safely fall back to Mica.
+        if let Err(acrylic_err) = window_vibrancy::apply_acrylic(window, Some((11, 14, 20, 170))) {
+            tracing::debug!("Acrylic unavailable ({acrylic_err}), trying Mica");
+            if let Err(mica_err) = window_vibrancy::apply_mica(window, Some(true)) {
+                tracing::debug!("Mica unavailable ({mica_err}), using CSS glass fallback");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Err(err) = window_vibrancy::apply_vibrancy(
+            window,
+            window_vibrancy::NSVisualEffectMaterial::HudWindow,
+            None,
+            Some(16.0),
+        ) {
+            tracing::debug!("macOS vibrancy unavailable ({err}), using CSS glass fallback");
+        }
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = window;
+    }
+}
+
+/// Entry point for the `meetup.` Tauri v2 desktop application.
+///
+/// # Panics
+/// Logs and exits cleanly only if Tauri itself fails to initialize the OS event loop.
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("meetup=info,warn")),
+        )
+        .try_init();
+
+    // Silence verbose C-level ggml logs in production UI runs.
+    transcribe_cpp::disable_logging();
+
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let app_data_dir = app
+                .path()
+                .app_data_dir()
+                .context("не удалось определить папку данных приложения")?;
+            let db_path = app_data_dir.join("meetup.db");
+            let models_dir = app_data_dir.join("models");
+
+            let storage = Storage::open(&db_path, &models_dir)
+                .context("не удалось инициализировать локальную базу данных")?;
+            let engine = EngineHandle::spawn()
+                .context("не удалось запустить фоновый движок распознавания")?;
+
+            app.manage(AppState::new(storage, engine));
+
+            if let Some(window) = app.get_webview_window("main") {
+                apply_window_vibrancy(&window);
+            }
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_bootstrap_state,
+            commands::refresh_hardware,
+            commands::check_ffmpeg,
+            commands::scan_models,
+            commands::save_settings,
+            commands::unload_models,
+            commands::download_model,
+            commands::cancel_download,
+            commands::list_projects,
+            commands::get_project,
+            commands::rename_project,
+            commands::delete_project,
+            commands::rename_speaker,
+            commands::search_transcripts,
+            commands::list_vocab_profiles,
+            commands::upsert_vocab_profile,
+            commands::delete_vocab_profile,
+            commands::import_vocab_file,
+            commands::export_vocab_file,
+            commands::export_transcript,
+            commands::start_transcription,
+            commands::cancel_transcription,
+        ]);
+
+    if let Err(err) = builder.run(tauri::generate_context!()) {
+        tracing::error!("fatal Tauri runtime error: {err}");
+    }
+}

@@ -1,0 +1,623 @@
+// Tauri `#[tauri::command]` handlers require owned parameter types (`State<'_, AppState>`, `String`)
+// and return `CmdResult<T>` across IPC boundaries.
+#![allow(clippy::missing_errors_doc, clippy::needless_pass_by_value)]
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use serde::Serialize;
+use tauri::ipc::Channel;
+use tauri::State;
+use tokio_util::sync::CancellationToken;
+use transcribe_cpp::CancelToken as NativeCancelToken;
+
+use crate::engine::{EngineHandle, TranscribeEvent, TranscribeJob};
+use crate::error::{CmdResult, CommandError, MeetupError};
+use crate::export::{export_project, ExportFormat};
+use crate::hardware::{self, HardwareSummary};
+use crate::media::{self, FfmpegStatus};
+use crate::models::downloader::{self, DownloadEvent};
+use crate::models::gguf::ModelRole;
+use crate::models::{self, CatalogModel, ScannedModel};
+use crate::storage::{AppSettings, ProjectDetail, ProjectSummary, SearchHit, Storage};
+use crate::vocabulary::{self, VocabEntry, VocabProfile};
+
+/// Active cancellation handles for an in-flight transcription pipeline.
+#[derive(Clone)]
+struct ActiveTranscription {
+    async_cancel: CancellationToken,
+    native_cancel: NativeCancelToken,
+}
+
+/// Shared Tauri application state.
+pub struct AppState {
+    pub storage: Storage,
+    pub engine: EngineHandle,
+    active_job: Mutex<Option<ActiveTranscription>>,
+    active_downloads: Mutex<HashMap<String, CancellationToken>>,
+}
+
+impl AppState {
+    #[must_use]
+    pub fn new(storage: Storage, engine: EngineHandle) -> Self {
+        Self {
+            storage,
+            engine,
+            active_job: Mutex::new(None),
+            active_downloads: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn set_active_job(&self, job: Option<ActiveTranscription>) {
+        let mut guard = self
+            .active_job
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = job;
+    }
+
+    fn cancel_active_job(&self) -> bool {
+        let guard = self
+            .active_job
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ref active) = *guard {
+            active.async_cancel.cancel();
+            active.native_cancel.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn register_download(&self, model_id: &str, token: CancellationToken) {
+        let mut guard = self
+            .active_downloads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(model_id.to_string(), token);
+    }
+
+    fn remove_download(&self, model_id: &str) {
+        let mut guard = self
+            .active_downloads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(model_id);
+    }
+
+    fn cancel_download_token(&self, model_id: &str) -> bool {
+        let guard = self
+            .active_downloads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tok) = guard.get(model_id) {
+            tok.cancel();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Initial state payload loaded by the frontend on startup.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapState {
+    pub settings: AppSettings,
+    pub hardware: HardwareSummary,
+    pub ffmpeg: FfmpegStatus,
+    pub models: Vec<ScannedModel>,
+    pub catalog: Vec<CatalogModel>,
+    pub projects: Vec<ProjectSummary>,
+    pub vocab_profiles: Vec<VocabProfile>,
+}
+
+/// Response returned immediately when a meetup transcription starts.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartTranscriptionResponse {
+    pub project: ProjectSummary,
+}
+
+#[tauri::command]
+pub async fn get_bootstrap_state(state: State<'_, AppState>) -> CmdResult<BootstrapState> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || -> Result<BootstrapState, MeetupError> {
+        let settings = storage.load_settings()?;
+        let hardware = hardware::discover_hardware();
+        let ffmpeg = media::detect_ffmpeg(settings.ffmpeg_path.as_deref());
+        let models = models::scan_models_dir(&settings.models_dir).unwrap_or_default();
+        let catalog = models::builtin_catalog();
+        let projects = storage.list_projects()?;
+        let vocab_profiles = storage.list_vocab_profiles()?;
+
+        Ok(BootstrapState {
+            settings,
+            hardware,
+            ffmpeg,
+            models,
+            catalog,
+            projects,
+            vocab_profiles,
+        })
+    })
+    .await
+    .map_err(|e| CommandError::new("runtime", e.to_string()))?
+    .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn refresh_hardware() -> CmdResult<HardwareSummary> {
+    tokio::task::spawn_blocking(hardware::discover_hardware)
+        .await
+        .map_err(|e| CommandError::new("runtime", e.to_string()))
+}
+
+#[tauri::command]
+pub async fn check_ffmpeg(custom_path: Option<String>) -> CmdResult<FfmpegStatus> {
+    tokio::task::spawn_blocking(move || media::detect_ffmpeg(custom_path.as_deref()))
+        .await
+        .map_err(|e| CommandError::new("runtime", e.to_string()))
+}
+
+#[tauri::command]
+pub async fn scan_models(
+    state: State<'_, AppState>,
+    dir_override: Option<String>,
+) -> CmdResult<Vec<ScannedModel>> {
+    let target_dir = if let Some(dir) = dir_override {
+        dir
+    } else {
+        state
+            .storage
+            .load_settings()
+            .map_err(CommandError::from)?
+            .models_dir
+    };
+
+    tokio::task::spawn_blocking(move || models::scan_models_dir(&target_dir))
+        .await
+        .map_err(|e| CommandError::new("runtime", e.to_string()))?
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn save_settings(
+    state: State<'_, AppState>,
+    settings: AppSettings,
+) -> CmdResult<AppSettings> {
+    let storage = state.storage.clone();
+    let saved = settings.clone();
+    tokio::task::spawn_blocking(move || storage.save_settings(&saved))
+        .await
+        .map_err(|e| CommandError::new("runtime", e.to_string()))?
+        .map_err(CommandError::from)?;
+
+    // Ensure models directory exists whenever changed.
+    if !settings.models_dir.trim().is_empty() {
+        let _ = tokio::fs::create_dir_all(&settings.models_dir).await;
+    }
+
+    Ok(settings)
+}
+
+#[tauri::command]
+pub fn unload_models(state: State<'_, AppState>) {
+    state.engine.unload_models();
+}
+
+#[tauri::command]
+pub async fn download_model(
+    state: State<'_, AppState>,
+    model_id: String,
+    channel: Channel<DownloadEvent>,
+) -> CmdResult<String> {
+    let catalog = models::builtin_catalog();
+    let entry = catalog
+        .into_iter()
+        .find(|m| m.id == model_id)
+        .ok_or_else(|| CommandError::new("not_found", "модель не найдена в каталоге"))?;
+
+    let settings = state.storage.load_settings().map_err(CommandError::from)?;
+    let dest_dir = PathBuf::from(&settings.models_dir);
+    let cancel = CancellationToken::new();
+    state.register_download(&model_id, cancel.clone());
+
+    let result = downloader::download_catalog_model(&entry, &dest_dir, cancel, |ev| {
+        let _ = channel.send(ev);
+    })
+    .await;
+
+    state.remove_download(&model_id);
+
+    match result {
+        Ok(path) => Ok(path.to_string_lossy().into_owned()),
+        Err(MeetupError::Cancelled) => Err(CommandError::from(MeetupError::Cancelled)),
+        Err(err) => {
+            let _ = channel.send(DownloadEvent::Failed {
+                model_id,
+                message: err.to_string(),
+            });
+            Err(CommandError::from(err))
+        }
+    }
+}
+
+#[must_use]
+#[tauri::command]
+pub fn cancel_download(state: State<'_, AppState>, model_id: String) -> bool {
+    state.cancel_download_token(&model_id)
+}
+
+#[tauri::command]
+pub async fn list_projects(state: State<'_, AppState>) -> CmdResult<Vec<ProjectSummary>> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || storage.list_projects())
+        .await
+        .map_err(|e| CommandError::new("runtime", e.to_string()))?
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn get_project(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> CmdResult<Option<ProjectDetail>> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || storage.get_project(&project_id))
+        .await
+        .map_err(|e| CommandError::new("runtime", e.to_string()))?
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn rename_project(
+    state: State<'_, AppState>,
+    project_id: String,
+    title: String,
+) -> CmdResult<()> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || storage.rename_project(&project_id, &title))
+        .await
+        .map_err(|e| CommandError::new("runtime", e.to_string()))?
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn delete_project(state: State<'_, AppState>, project_id: String) -> CmdResult<()> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || storage.delete_project(&project_id))
+        .await
+        .map_err(|e| CommandError::new("runtime", e.to_string()))?
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn rename_speaker(
+    state: State<'_, AppState>,
+    project_id: String,
+    speaker_id: i32,
+    display_name: String,
+) -> CmdResult<()> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || {
+        storage.rename_speaker(&project_id, speaker_id, &display_name)
+    })
+    .await
+    .map_err(|e| CommandError::new("runtime", e.to_string()))?
+    .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn search_transcripts(
+    state: State<'_, AppState>,
+    query: String,
+) -> CmdResult<Vec<SearchHit>> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || storage.search_transcripts(&query, 50))
+        .await
+        .map_err(|e| CommandError::new("runtime", e.to_string()))?
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn list_vocab_profiles(state: State<'_, AppState>) -> CmdResult<Vec<VocabProfile>> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || storage.list_vocab_profiles())
+        .await
+        .map_err(|e| CommandError::new("runtime", e.to_string()))?
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn upsert_vocab_profile(
+    state: State<'_, AppState>,
+    profile: VocabProfile,
+) -> CmdResult<VocabProfile> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || storage.upsert_vocab_profile(&profile))
+        .await
+        .map_err(|e| CommandError::new("runtime", e.to_string()))?
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn delete_vocab_profile(state: State<'_, AppState>, profile_id: String) -> CmdResult<()> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || storage.delete_vocab_profile(&profile_id))
+        .await
+        .map_err(|e| CommandError::new("runtime", e.to_string()))?
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn import_vocab_file(path: String) -> CmdResult<Vec<VocabEntry>> {
+    let is_json = Path::new(&path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+    let content = tokio::fs::read_to_string(&path)
+        .await
+        .map_err(MeetupError::from)
+        .map_err(CommandError::from)?;
+    vocabulary::import_entries(&content, is_json).map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn export_vocab_file(
+    state: State<'_, AppState>,
+    profile_id: String,
+    dest_path: String,
+) -> CmdResult<()> {
+    let storage = state.storage.clone();
+    let pid = profile_id.clone();
+    let profiles = tokio::task::spawn_blocking(move || storage.list_vocab_profiles())
+        .await
+        .map_err(|e| CommandError::new("runtime", e.to_string()))?
+        .map_err(CommandError::from)?;
+
+    let profile = profiles
+        .into_iter()
+        .find(|p| p.id == pid)
+        .ok_or_else(|| CommandError::new("not_found", "профиль словаря не найден"))?;
+
+    let is_json = Path::new(&dest_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+
+    let content = if is_json {
+        serde_json::to_string_pretty(&profile)
+            .map_err(MeetupError::from)
+            .map_err(CommandError::from)?
+    } else {
+        vocabulary::format_entries_to_text(&profile.entries)
+    };
+
+    tokio::fs::write(&dest_path, content)
+        .await
+        .map_err(MeetupError::from)
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn export_transcript(
+    state: State<'_, AppState>,
+    project_id: String,
+    format: ExportFormat,
+    dest_path: String,
+) -> CmdResult<()> {
+    let storage = state.storage.clone();
+    let detail = tokio::task::spawn_blocking(move || storage.get_project(&project_id))
+        .await
+        .map_err(|e| CommandError::new("runtime", e.to_string()))?
+        .map_err(CommandError::from)?
+        .ok_or_else(|| CommandError::new("not_found", "проект не найден"))?;
+
+    let rendered = export_project(&detail, format).map_err(CommandError::from)?;
+    tokio::fs::write(&dest_path, rendered)
+        .await
+        .map_err(MeetupError::from)
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_lines)]
+pub async fn start_transcription(
+    state: State<'_, AppState>,
+    media_path: String,
+    existing_project_id: Option<String>,
+    channel: Channel<TranscribeEvent>,
+) -> CmdResult<StartTranscriptionResponse> {
+    let settings = state.storage.load_settings().map_err(CommandError::from)?;
+
+    // 1. Verify FFmpeg availability.
+    let ffmpeg_status = {
+        let custom = settings.ffmpeg_path.clone();
+        tokio::task::spawn_blocking(move || media::detect_ffmpeg(custom.as_deref()))
+            .await
+            .map_err(|e| CommandError::new("runtime", e.to_string()))?
+    };
+    let ffmpeg_bin = ffmpeg_status.ffmpeg_path.ok_or_else(|| {
+        CommandError::new(
+            "ffmpeg_missing",
+            "ffmpeg не найден — укажите путь в настройках или установите ffmpeg",
+        )
+    })?;
+
+    // 2. Scan external models folder & resolve ASR / VAD / Diarize GGUF paths.
+    let models_dir = settings.models_dir.clone();
+    let scanned = tokio::task::spawn_blocking(move || models::scan_models_dir(&models_dir))
+        .await
+        .map_err(|e| CommandError::new("runtime", e.to_string()))?
+        .map_err(CommandError::from)?;
+
+    let asr_model_path = models::find_model_by_role(
+        &scanned,
+        ModelRole::Asr,
+        settings.active_asr_model.as_deref(),
+    )
+    .ok_or_else(|| {
+        CommandError::new(
+            "model_missing",
+            "модель распознавания (.gguf) не найдена — скачайте Orukeet в настройках",
+        )
+    })?;
+
+    let vad_model_path = models::find_model_by_role(
+        &scanned,
+        ModelRole::Vad,
+        settings.active_vad_model.as_deref(),
+    );
+    let diarize_model_path = models::find_model_by_role(
+        &scanned,
+        ModelRole::Diarize,
+        settings.active_diarize_model.as_deref(),
+    );
+
+    // 3. Probe media duration (fast non-blocking ffprobe call).
+    let estimated_duration_ms = if let Some(ref probe_bin) = ffmpeg_status.ffprobe_path {
+        media::probe_duration_ms(probe_bin, &media_path).await.ok()
+    } else {
+        None
+    };
+
+    // 4. Create or reuse SQLite project record immediately so the workspace opens right away.
+    let project = if let Some(pid) = existing_project_id {
+        let storage = state.storage.clone();
+        let maybe_existing = tokio::task::spawn_blocking(move || storage.get_project(&pid))
+            .await
+            .map_err(|e| CommandError::new("runtime", e.to_string()))?
+            .map_err(CommandError::from)?;
+        if let Some(detail) = maybe_existing {
+            detail.summary
+        } else {
+            create_new_project(&state.storage, &media_path, estimated_duration_ms).await?
+        }
+    } else {
+        create_new_project(&state.storage, &media_path, estimated_duration_ms).await?
+    };
+
+    // Cancel any previous run and register fresh cancellation tokens.
+    let _ = state.cancel_active_job();
+    let async_cancel = CancellationToken::new();
+    let native_cancel = NativeCancelToken::new();
+    state.set_active_job(Some(ActiveTranscription {
+        async_cancel: async_cancel.clone(),
+        native_cancel: native_cancel.clone(),
+    }));
+
+    // Load active meetup vocabulary entries from enabled profiles.
+    let vocab_entries = {
+        let storage = state.storage.clone();
+        let profiles = tokio::task::spawn_blocking(move || storage.list_vocab_profiles())
+            .await
+            .map_err(|e| CommandError::new("runtime", e.to_string()))?
+            .map_err(CommandError::from)?;
+        vocabulary::collect_active_entries(&profiles)
+    };
+
+    // 5. Extract 16 kHz mono PCM via FFmpeg stdout pipe asynchronously.
+    let _ = channel.send(TranscribeEvent::Stage {
+        stage: "extracting_audio".to_string(),
+        device_label: "FFmpeg".to_string(),
+        notice: None,
+    });
+
+    let pcm = match media::extract_audio_pcm_16k(
+        &ffmpeg_bin,
+        &media_path,
+        estimated_duration_ms,
+        &async_cancel,
+        |extracted_ms, total_ms| {
+            #[allow(clippy::cast_precision_loss)]
+            let pct = total_ms.map_or(20.0_f32, |tot| {
+                if tot == 0 {
+                    20.0
+                } else {
+                    ((extracted_ms as f32 / tot as f32) * 100.0).clamp(0.0, 99.0)
+                }
+            });
+            let _ = channel.send(TranscribeEvent::Progress {
+                stage: "extracting_audio".to_string(),
+                percent: pct,
+                speed_xrt: None,
+                device_label: "FFmpeg".to_string(),
+            });
+        },
+    )
+    .await
+    {
+        Ok(samples) => samples,
+        Err(MeetupError::Cancelled) => {
+            let _ = channel.send(TranscribeEvent::Cancelled {
+                project_id: project.id.clone(),
+            });
+            return Err(CommandError::from(MeetupError::Cancelled));
+        }
+        Err(err) => {
+            let _ = channel.send(TranscribeEvent::Failed {
+                project_id: project.id.clone(),
+                message: err.to_string(),
+            });
+            return Err(CommandError::from(err));
+        }
+    };
+
+    // 6. Hand PCM buffer to the dedicated OS GGML inference worker thread.
+    let job = TranscribeJob {
+        project_id: project.id.clone(),
+        pcm,
+        asr_model_path,
+        vad_model_path,
+        diarize_model_path,
+        diarization_enabled: settings.diarization_enabled,
+        speaker_count_hint: settings.speaker_count_hint,
+        device_preference: settings.device_preference,
+        cpu_threads: settings.cpu_threads,
+        unload_vram_after_run: settings.unload_vram_after_run,
+        language: settings.language,
+        vad_threshold: settings.vad_threshold,
+        decode_mode: settings.decode_mode,
+        vocab_entries,
+        vocab_boost_strength: settings.vocab_boost_strength,
+        cancel_token: native_cancel,
+        storage: state.storage.clone(),
+        channel,
+    };
+
+    state.engine.submit(job).map_err(CommandError::from)?;
+
+    Ok(StartTranscriptionResponse { project })
+}
+
+#[must_use]
+#[tauri::command]
+pub fn cancel_transcription(state: State<'_, AppState>) -> bool {
+    state.cancel_active_job()
+}
+
+async fn create_new_project(
+    storage: &Storage,
+    media_path: &str,
+    estimated_duration_ms: Option<u64>,
+) -> CmdResult<ProjectSummary> {
+    let title = Path::new(media_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Новый митап")
+        .to_string();
+    let dur_i64 = i64::try_from(estimated_duration_ms.unwrap_or(0)).unwrap_or(0);
+    let media_owned = media_path.to_string();
+    let store = storage.clone();
+
+    tokio::task::spawn_blocking(move || {
+        store.create_project(&title, &media_owned, dur_i64, None, None, None)
+    })
+    .await
+    .map_err(|e| CommandError::new("runtime", e.to_string()))?
+    .map_err(CommandError::from)
+}

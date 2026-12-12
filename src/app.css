@@ -1,0 +1,132 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-sans: "Plus Jakarta Sans", "Inter", system-ui, -apple-system, sans-serif;
+    --font-body: "Inter", "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    --ease-calm: cubic-bezier(0.2, 0, 0, 1);
+  }
+
+  html,
+  body,
+  #app {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    background: transparent !important;
+    font-family: var(--font-body);
+    color: #e8eaed;
+    overflow: hidden;
+    user-select: none;
+  }
+}
+
+.font-display {
+  font-family: var(--font-sans);
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Layered Google Frosted Glass primitives */
+.glass-shell {
+  background: rgba(11, 14, 20, 0.76);
+}
+
+.glass-panel {
+  background: rgba(255, 255, 255, 0.055);
+  backdrop-filter: blur(36px) saturate(150%);
+  -webkit-backdrop-filter: blur(36px) saturate(150%);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+/* Lightweight panel without backdrop-filter for stacking safely near <video> */
+.glass-panel-lite {
+  background: rgba(18, 22, 31, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.glass-floating {
+  background: rgba(22, 27, 38, 0.78);
+  backdrop-filter: blur(44px) saturate(160%);
+  -webkit-backdrop-filter: blur(44px) saturate(160%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.18);
+}
+
+.glass-chip {
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  transition:
+    background-color 180ms var(--ease-calm),
+    border-color 180ms var(--ease-calm),
+    color 180ms var(--ease-calm),
+    transform 180ms var(--ease-calm);
+}
+
+.glass-chip:hover {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+.calm-transition {
+  transition:
+    background-color 180ms var(--ease-calm),
+    border-color 180ms var(--ease-calm),
+    color 180ms var(--ease-calm),
+    opacity 180ms var(--ease-calm),
+    transform 180ms var(--ease-calm);
+}
+
+/* Quiet custom scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+/* Calm range slider */
+input[type="range"].calm-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  outline: none;
+}
+
+input[type="range"].calm-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: #a8c7fa;
+  cursor: pointer;
+  border: 2px solid rgba(11, 14, 20, 0.85);
+}
+
+/* Transcript content preserves natural selection and casing */
+.transcript-selectable {
+  user-select: text;
+}
