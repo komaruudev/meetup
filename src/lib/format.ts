@@ -1,12 +1,12 @@
 import type { VocabEntry } from "./types";
 
 export const SPEAKER_PALETTE = [
-  { text: "#A8C7FA", bg: "rgba(168, 199, 250, 0.14)", border: "rgba(168, 199, 250, 0.28)", dot: "#A8C7FA" },
-  { text: "#81C995", bg: "rgba(129, 201, 149, 0.14)", border: "rgba(129, 201, 149, 0.28)", dot: "#81C995" },
-  { text: "#FDD663", bg: "rgba(253, 214, 99, 0.14)", border: "rgba(253, 214, 99, 0.28)", dot: "#FDD663" },
-  { text: "#D7AEFB", bg: "rgba(215, 174, 251, 0.14)", border: "rgba(215, 174, 251, 0.28)", dot: "#D7AEFB" },
-  { text: "#78D9EC", bg: "rgba(120, 217, 236, 0.14)", border: "rgba(120, 217, 236, 0.28)", dot: "#78D9EC" },
-  { text: "#F28B82", bg: "rgba(242, 139, 130, 0.14)", border: "rgba(242, 139, 130, 0.28)", dot: "#F28B82" },
+  { text: "#A8C7FA", bg: "rgba(168, 199, 250, 0.13)", border: "rgba(168, 199, 250, 0.26)", dot: "#A8C7FA" },
+  { text: "#81C995", bg: "rgba(129, 201, 149, 0.13)", border: "rgba(129, 201, 149, 0.26)", dot: "#81C995" },
+  { text: "#FDD663", bg: "rgba(253, 214, 99, 0.13)", border: "rgba(253, 214, 99, 0.26)", dot: "#FDD663" },
+  { text: "#78D9EC", bg: "rgba(120, 217, 236, 0.13)", border: "rgba(120, 217, 236, 0.26)", dot: "#78D9EC" },
+  { text: "#D7AEFB", bg: "rgba(215, 174, 251, 0.13)", border: "rgba(215, 174, 251, 0.26)", dot: "#D7AEFB" },
+  { text: "#F28B82", bg: "rgba(242, 139, 130, 0.13)", border: "rgba(242, 139, 130, 0.26)", dot: "#F28B82" },
 ] as const;
 
 export function speakerTheme(speakerId: number) {
@@ -26,6 +26,41 @@ export function formatTimestamp(ms: number): string {
     return `${pad(hours)}:${pad(minutes)}:${pad(seconds)}`;
   }
   return `${pad(minutes)}:${pad(seconds)}`;
+}
+
+/** Parse `MM:SS` or `HH:MM:SS` timestamp string into milliseconds. */
+export function parseTimestampToMs(raw: string): number | null {
+  const cleaned = raw.trim().replace(/^[[(]+|[\])]+$/g, "");
+  const parts = cleaned.split(":");
+  if (parts.length !== 2 && parts.length !== 3) return null;
+  const nums = parts.map((p) => Number(p));
+  if (nums.some((n) => !Number.isInteger(n) || n < 0)) return null;
+
+  if (nums.length === 2) {
+    const [m, s] = nums;
+    if (s >= 60) return null;
+    return (m * 60 + s) * 1000;
+  }
+  const [h, m, s] = nums;
+  if (m >= 60 || s >= 60) return null;
+  return (h * 3600 + m * 60 + s) * 1000;
+}
+
+export function pluralizeRu(count: number, one: string, few: string, many: string): string {
+  const abs = Math.abs(count) % 100;
+  const last = abs % 10;
+  if (abs >= 11 && abs <= 19) return `${count} ${many}`;
+  if (last === 1) return `${count} ${one}`;
+  if (last >= 2 && last <= 4) return `${count} ${few}`;
+  return `${count} ${many}`;
+}
+
+export function pluralizePasses(count: number): string {
+  return pluralizeRu(count, "прогон", "прогона", "прогонов");
+}
+
+export function pluralizeTerms(count: number): string {
+  return pluralizeRu(count, "термин", "термина", "терминов");
 }
 
 export function formatBytes(bytes: number): string {
@@ -49,12 +84,14 @@ export function formatSpeed(bytesPerSec: number): string {
 export function formatRelativeDate(unixSec: number): string {
   if (!unixSec) return "";
   const date = new Date(unixSec * 1000);
-  return date.toLocaleDateString("ru-RU", {
-    day: "numeric",
-    month: "short",
-    hour: "2-digit",
-    minute: "2-digit",
-  }).toLowerCase();
+  return date
+    .toLocaleDateString("ru-RU", {
+      day: "numeric",
+      month: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+    })
+    .toLowerCase();
 }
 
 export function stageLabel(stage: string): string {
@@ -67,11 +104,21 @@ export function stageLabel(stage: string): string {
       return "разделение спикеров";
     case "transcribing":
       return "распознавание речи";
+    case "multipass":
+      return "дополнительный прогон";
+    case "saving_bundle":
+      return "сборка общего файла";
     case "completed":
       return "готово";
     default:
       return "подготовка";
   }
+}
+
+export function mediaExtension(path: string): string {
+  const dot = path.lastIndexOf(".");
+  if (dot < 0) return "";
+  return path.slice(dot + 1).toLowerCase();
 }
 
 export function parseVocabText(text: string): VocabEntry[] {
@@ -118,8 +165,5 @@ export const SUPPORTED_MEDIA_EXTENSIONS = [
 ];
 
 export function isSupportedMediaPath(path: string): boolean {
-  const dot = path.lastIndexOf(".");
-  if (dot < 0) return false;
-  const ext = path.slice(dot + 1).toLowerCase();
-  return SUPPORTED_MEDIA_EXTENSIONS.includes(ext);
+  return SUPPORTED_MEDIA_EXTENSIONS.includes(mediaExtension(path));
 }

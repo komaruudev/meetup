@@ -6,7 +6,7 @@
     pickVocabExportFile,
     pickVocabImportFile,
   } from "../api";
-  import { formatVocabText, parseVocabText } from "../format";
+  import { formatVocabText, parseVocabText, pluralizeTerms } from "../format";
   import { appStore } from "../state.svelte";
   import type { VocabProfile } from "../types";
 
@@ -113,26 +113,34 @@
   }
 </script>
 
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key === "Escape" && appStore.vocabOpen) {
+      appStore.vocabOpen = false;
+    }
+  }}
+/>
+
 {#if appStore.vocabOpen}
   <button
     type="button"
     aria-label="закрыть словарь"
     onclick={() => (appStore.vocabOpen = false)}
-    class="fixed inset-0 z-40 bg-black/50 cursor-default"
+    class="fixed inset-0 z-40 bg-black/55 cursor-default"
   ></button>
 
   <div
     role="dialog"
     aria-modal="true"
     aria-label="словарь терминов"
-    class="glass-floating fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-50 w-[820px] max-w-[94vw] h-[600px] max-h-[86vh] rounded-3xl flex flex-col overflow-hidden"
+    class="glass-floating fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-50 w-[820px] max-w-[94vw] h-[600px] max-h-[86vh] rounded-[24px] flex flex-col overflow-hidden"
   >
     <!-- Header -->
     <div class="flex items-center justify-between px-6 py-4 border-b border-white/[0.08] shrink-0">
       <div>
         <h2 class="font-display text-[16px] font-medium text-[#E8EAED]">словарь терминов</h2>
         <p class="text-[12px] text-[#9AA0A6] mt-0.5">
-          бустинг префиксов и фонетическая коррекция технических терминов с сохранением регистра
+          бустинг префиксов, фонетическая коррекция и передача канонических терминов в саммари ии
         </p>
       </div>
 
@@ -140,32 +148,37 @@
         type="button"
         onclick={() => (appStore.vocabOpen = false)}
         aria-label="закрыть"
-        class="h-8 w-8 rounded-full flex items-center justify-center text-[#9AA0A6] hover:text-[#E8EAED] hover:bg-white/10 calm-transition cursor-pointer"
+        class="h-8 w-8 rounded-full flex items-center justify-center text-[#9AA0A6] hover:text-[#E8EAED] hover:bg-white/[0.09] calm-transition cursor-pointer"
       >
-        ×
+        <svg class="h-4 w-4" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+          <path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6" stroke-linecap="round" />
+        </svg>
       </button>
     </div>
 
     <!-- Main split: profile list + editor -->
-    <div class="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-[240px_1fr]">
+    <div class="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-[248px_1fr]">
       <!-- Left sidebar: profiles -->
-      <div class="border-r border-white/[0.07] p-3.5 flex flex-col gap-2 overflow-y-auto">
+      <div class="border-r border-white/[0.07] p-3.5 flex flex-col gap-2.5 overflow-y-auto">
         <button
           type="button"
           onclick={startNewProfile}
-          class="w-full rounded-full bg-[#A8C7FA]/16 border border-[#A8C7FA]/35 py-2 text-[12px] text-[#A8C7FA] hover:bg-[#A8C7FA]/25 calm-transition cursor-pointer"
+          class="glass-btn-tonal w-full rounded-full py-2 text-[12px] font-medium cursor-pointer flex items-center justify-center gap-1.5"
         >
-          + новый профиль
+          <svg class="h-3.5 w-3.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
+            <path d="M8 3.5v9M3.5 8h9" stroke-linecap="round" />
+          </svg>
+          <span>новый профиль</span>
         </button>
 
-        <div class="flex flex-col gap-1.5 mt-1">
+        <div class="flex flex-col gap-1.5">
           {#each appStore.vocabProfiles as prof (prof.id)}
             {@const isSelected = selectedId === prof.id}
             <div
-              class={`rounded-2xl border px-3 py-2.5 flex items-center justify-between gap-2 calm-transition ${
+              class={`rounded-[16px] border px-3 py-2.5 flex items-center justify-between gap-2 calm-transition ${
                 isSelected
-                  ? "bg-white/[0.1] border-white/20"
-                  : "bg-white/[0.03] border-white/[0.06]"
+                  ? "bg-white/[0.09] border-white/[0.18]"
+                  : "bg-white/[0.025] border-white/[0.06] hover:bg-white/[0.05]"
               }`}
             >
               <button
@@ -175,17 +188,20 @@
               >
                 <p class="text-[13px] text-[#E8EAED] truncate">{prof.name}</p>
                 <p class="font-mono-tabular text-[11px] text-[#9AA0A6]">
-                  {prof.entries.length} терм.
+                  {pluralizeTerms(prof.entries.length)}
                 </p>
               </button>
 
-              <input
-                type="checkbox"
-                checked={prof.enabled}
-                onchange={() => toggleProfileEnabled(prof)}
-                title="активировать профиль"
-                class="h-4 w-4 accent-[#A8C7FA] cursor-pointer shrink-0"
-              />
+              <button
+                type="button"
+                role="switch"
+                aria-checked={prof.enabled}
+                aria-label={`активировать профиль ${prof.name}`}
+                onclick={() => toggleProfileEnabled(prof)}
+                class="pixel-switch"
+              >
+                <span class="pixel-switch-thumb"></span>
+              </button>
             </div>
           {/each}
         </div>
@@ -193,10 +209,10 @@
         <!-- Boost strength slider at bottom of sidebar -->
         <div class="mt-auto pt-3 border-t border-white/[0.07] flex flex-col gap-2 px-1">
           <div class="flex items-center justify-between">
-            <label for="boost-slider" class="text-[11px] text-[#9AA0A6]">
+            <label for="boost-slider" class="text-[11.5px] text-[#9AA0A6]">
               сила влияния словаря
             </label>
-            <span class="font-mono-tabular text-[11px] text-[#A8C7FA]">
+            <span class="font-mono-tabular text-[11.5px] text-[#A8C7FA]">
               {Math.round(appStore.settings.vocabBoostStrength * 100)}%
             </span>
           </div>
@@ -221,7 +237,7 @@
               type="text"
               bind:value={nameDraft}
               placeholder="название профиля"
-              class="flex-1 rounded-xl bg-white/[0.06] border border-white/10 px-3.5 py-2 text-[14px] text-[#E8EAED] outline-none focus:border-[#A8C7FA]/50"
+              class="glass-input flex-1 rounded-[12px] px-3.5 py-2 text-[14px]"
             />
             <span class="font-mono-tabular text-[12px] text-[#9AA0A6] shrink-0">
               терминов: {parsedCount}
@@ -239,7 +255,7 @@
             bind:value={textDraft}
             spellcheck="false"
             placeholder="Orukeet&#10;Tokio | токио&#10;Kubernetes | кубернетес, кубер, к8с"
-            class="transcript-selectable flex-1 min-h-0 w-full resize-none rounded-2xl bg-white/[0.04] border border-white/10 p-4 font-mono-tabular text-[13px] leading-relaxed text-[#E8EAED] placeholder:text-[#9AA0A6]/50 focus:border-[#A8C7FA]/50 outline-none"
+            class="transcript-selectable glass-input flex-1 min-h-0 w-full resize-none rounded-[18px] p-4 font-mono-tabular text-[13px] leading-relaxed placeholder:text-[#9AA0A6]/50"
           ></textarea>
 
           <div class="flex items-center justify-between gap-2 pt-1">
@@ -272,7 +288,7 @@
             <button
               type="button"
               onclick={handleSave}
-              class="rounded-full bg-[#A8C7FA] text-[#0B0E14] font-medium px-5 py-1.5 text-[13px] hover:bg-[#bdd5fc] calm-transition cursor-pointer"
+              class="glass-btn-primary rounded-full font-medium px-5 py-1.5 text-[13px] cursor-pointer"
             >
               сохранить
             </button>

@@ -1,18 +1,36 @@
 import * as api from "./api";
+import { pluralizePasses } from "./format";
 import type {
   ActiveDownloadState,
+  AiModelInfo,
+  AiSettings,
   AppSettings,
   CatalogModel,
+  ConnectionTestResult,
   DialogueSegment,
   FfmpegStatus,
   HardwareSummary,
+  MultiPassEvent,
   PipelineStatus,
   ProjectDetail,
   ProjectSummary,
+  RightPaneView,
   ScannedModel,
+  SettingsTab,
   SpeakerMeta,
+  SummaryEvent,
+  SummaryExportFormat,
+  TranscribeEvent,
   VocabProfile,
 } from "./types";
+
+const DEFAULT_AI_SETTINGS: AiSettings = {
+  baseUrl: "http://127.0.0.1:11434/v1",
+  apiKey: "",
+  modelName: "",
+  systemPromptPreset: "meetup_standard",
+  temperature: 0.25,
+};
 
 const DEFAULT_SETTINGS: AppSettings = {
   modelsDir: "",
@@ -31,9 +49,25 @@ const DEFAULT_SETTINGS: AppSettings = {
   vocabBoostStrength: 0.65,
 };
 
+const IDLE_PIPELINE: PipelineStatus = {
+  active: false,
+  mode: "transcribe",
+  projectId: null,
+  stage: "",
+  percent: 0,
+  speedXrt: null,
+  deviceLabel: "",
+  notice: null,
+  error: null,
+  passNumber: null,
+  totalPasses: null,
+  passLabel: null,
+};
+
 export class MeetupStore {
   ready = $state(false);
   settings = $state<AppSettings>({ ...DEFAULT_SETTINGS });
+  aiSettings = $state<AiSettings>({ ...DEFAULT_AI_SETTINGS });
   hardware = $state<HardwareSummary | null>(null);
   ffmpeg = $state<FfmpegStatus>({
     found: false,
@@ -48,6 +82,7 @@ export class MeetupStore {
 
   // Active workspace project
   activeProject = $state<ProjectDetail | null>(null);
+  rightPaneView = $state<RightPaneView>("transcript");
 
   // Video playback state
   currentTimeMs = $state(0);
@@ -60,9 +95,34 @@ export class MeetupStore {
   searchQuery = $state("");
   autoScroll = $state(true);
 
+  // Post-transcription multi-pass controls
+  extraPassesEnabled = $state(false);
+  extraPassCount = $state(2);
+  lastBundlePath = $state<string | null>(null);
+
+  // AI Provider discovery & connection status
+  aiModels = $state<AiModelInfo[]>([]);
+  aiModelsLoading = $state(false);
+  aiTesting = $state(false);
+  aiConnectionStatus = $state<{
+    ok: boolean;
+    message: string;
+    latencyMs?: number;
+  } | null>(null);
+
+  // AI Summary workflow state
+  summaryIncludeVocab = $state(true);
+  summaryIncludeExtraPasses = $state(true);
+  summaryFocusHint = $state("");
+  summaryStreaming = $state(false);
+  summaryStreamingProjectId = $state<string | null>(null);
+  summaryStreamText = $state("");
+  summaryStreamModel = $state<string | null>(null);
+  summaryError = $state<string | null>(null);
+
   // Modals / drawers
   settingsOpen = $state(false);
-  settingsInitialTab = $state<"models" | "device" | "recognition">("models");
+  settingsInitialTab = $state<SettingsTab>("models");
   vocabOpen = $state(false);
   projectsOpen = $state(false);
 
@@ -70,17 +130,8 @@ export class MeetupStore {
   toast = $state<{ text: string; tone: "info" | "success" | "error" } | null>(null);
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
 
-  // Live transcription pipeline state
-  pipeline = $state<PipelineStatus>({
-    active: false,
-    projectId: null,
-    stage: "",
-    percent: 0,
-    speedXrt: null,
-    deviceLabel: "",
-    notice: null,
-    error: null,
-  });
+  // Live transcription / multi-pass pipeline state
+  pipeline = $state<PipelineStatus>({ ...IDLE_PIPELINE });
 
   // Active model downloads keyed by catalog modelId
   downloads = $state<Record<string, ActiveDownloadState>>({});
@@ -92,6 +143,23 @@ export class MeetupStore {
   hasAsrModel = $derived(this.asrModels.length > 0);
   needsOnboarding = $derived(!this.ffmpeg.found || !this.hasAsrModel);
   enabledVocabCount = $derived(this.vocabProfiles.filter((p) => p.enabled).length);
+  activeVocabTermsCount = $derived.by(() => {
+    let total = 0;
+    for (const prof of this.vocabProfiles) {
+      if (prof.enabled) total += prof.entries.length;
+    }
+    return total;
+  });
+
+  /** Total completed STT passes for the active project (Pass 1 primary + N extra passes). */
+  completedPassCount = $derived.by(() => {
+    if (!this.activeProject || this.activeProject.segments.length === 0) return 0;
+    return 1 + this.activeProject.passes.length;
+  });
+
+  isAiConfigured = $derived(
+    this.aiSettings.baseUrl.trim().length > 0 && this.aiSettings.modelName.trim().length > 0,
+  );
 
   speakerNameMap = $derived.by(() => {
     const map = new Map<number, string>();
@@ -107,6 +175,7 @@ export class MeetupStore {
     try {
       const boot = await api.getBootstrapState();
       this.settings = boot.settings;
+      this.aiSettings = boot.aiSettings;
       this.hardware = boot.hardware;
       this.ffmpeg = boot.ffmpeg;
       this.models = boot.models;
@@ -128,17 +197,20 @@ export class MeetupStore {
     }, 3600);
   }
 
-  openSettings(tab: "models" | "device" | "recognition" = "models"): void {
+  openSettings(tab: SettingsTab = "models"): void {
     this.settingsInitialTab = tab;
     this.settingsOpen = true;
   }
 
   closeWorkspace(): void {
     this.activeProject = null;
+    this.rightPaneView = "transcript";
     this.currentTimeMs = 0;
     this.durationMs = 0;
     this.isPlaying = false;
     this.searchQuery = "";
+    this.summaryError = null;
+    this.lastBundlePath = null;
   }
 
   requestSeek(ms: number): void {
@@ -159,10 +231,20 @@ export class MeetupStore {
         return;
       }
       this.activeProject = detail;
+      this.rightPaneView = "transcript";
       this.durationMs = detail.summary.durationMs;
       this.currentTimeMs = jumpToMs ?? 0;
       this.searchQuery = "";
       this.projectsOpen = false;
+      this.lastBundlePath = null;
+      this.summaryError = null;
+      if (this.summaryStreamingProjectId !== projectId) {
+        this.summaryStreamText = "";
+      }
+      if (detail.passes.length > 0) {
+        this.extraPassesEnabled = true;
+        this.summaryIncludeExtraPasses = true;
+      }
       if (jumpToMs !== undefined) {
         this.seekRequestMs = jumpToMs;
       }
@@ -234,14 +316,12 @@ export class MeetupStore {
     }
 
     this.pipeline = {
+      ...IDLE_PIPELINE,
       active: true,
+      mode: "transcribe",
       projectId: existingProjectId ?? null,
       stage: "extracting_audio",
-      percent: 0,
-      speedXrt: null,
       deviceLabel: "FFmpeg",
-      notice: null,
-      error: null,
     };
 
     try {
@@ -252,17 +332,20 @@ export class MeetupStore {
       );
 
       this.pipeline.projectId = project.id;
+      this.rightPaneView = "transcript";
+      this.lastBundlePath = null;
       // Open studio immediately so user can watch the video while transcription streams in.
       this.activeProject = {
         summary: project,
         speakers: [],
         segments: [],
+        passes: [],
+        aiSummary: null,
       };
       this.durationMs = project.durationMs;
       this.currentTimeMs = 0;
       this.projectsOpen = false;
 
-      // Refresh recent projects list
       this.projects = await api.listProjects();
     } catch (err) {
       const message = api.extractErrorMessage(err);
@@ -275,13 +358,18 @@ export class MeetupStore {
   async stopTranscription(): Promise<void> {
     try {
       await api.cancelTranscription();
-      this.showToast("останавливаем расшифровку", "info");
+      this.showToast(
+        this.pipeline.mode === "multipass"
+          ? "останавливаем доп. прогоны"
+          : "останавливаем расшифровку",
+        "info",
+      );
     } catch (err) {
       this.showToast(api.extractErrorMessage(err), "error");
     }
   }
 
-  private handleTranscribeEvent(ev: import("./types").TranscribeEvent): void {
+  private handleTranscribeEvent(ev: TranscribeEvent): void {
     switch (ev.event) {
       case "stage":
         this.pipeline.stage = ev.data.stage;
@@ -313,6 +401,7 @@ export class MeetupStore {
         if (this.activeProject && this.activeProject.summary.id === ev.data.projectId) {
           this.activeProject.summary.durationMs = ev.data.durationMs;
           this.activeProject.summary.deviceLabel = ev.data.deviceLabel;
+          this.activeProject.summary.segmentCount = ev.data.totalSegments;
         }
         this.showToast(
           `расшифровка завершена · ${ev.data.speedXrt.toFixed(1)}xRT`,
@@ -351,6 +440,337 @@ export class MeetupStore {
       }
     }
   }
+
+  // --- Additional STT Passes (Multi-Pass) ---
+
+  setExtraPassCount(next: number): void {
+    this.extraPassCount = Math.min(5, Math.max(1, Math.round(next)));
+  }
+
+  async startAdditionalPasses(countOverride?: number): Promise<void> {
+    if (!this.activeProject || this.activeProject.segments.length === 0) {
+      this.showToast("сначала выполните основную расшифровку", "info");
+      return;
+    }
+    if (this.pipeline.active) {
+      this.showToast("дождитесь завершения текущей обработки", "info");
+      return;
+    }
+
+    const extra = Math.min(5, Math.max(1, countOverride ?? this.extraPassCount));
+    const projectId = this.activeProject.summary.id;
+    const totalPasses = 1 + extra;
+
+    this.extraPassesEnabled = true;
+    this.pipeline = {
+      ...IDLE_PIPELINE,
+      active: true,
+      mode: "multipass",
+      projectId,
+      stage: "multipass",
+      percent: 0,
+      passNumber: 2,
+      totalPasses,
+      passLabel: `подготовка ${pluralizePasses(extra)}`,
+    };
+
+    try {
+      await api.runAdditionalPasses(projectId, extra, (ev) => this.handleMultiPassEvent(ev));
+    } catch (err) {
+      const message = api.extractErrorMessage(err);
+      this.pipeline.active = false;
+      this.pipeline.error = message;
+      if (!message.includes("остановлен") && !message.includes("отменен")) {
+        this.showToast(message, "error");
+      }
+    }
+  }
+
+  private handleMultiPassEvent(ev: MultiPassEvent): void {
+    switch (ev.event) {
+      case "stage":
+        this.pipeline.stage = ev.data.stage;
+        this.pipeline.passNumber = ev.data.passNumber;
+        this.pipeline.totalPasses = ev.data.totalPasses;
+        this.pipeline.passLabel = ev.data.label;
+        this.pipeline.deviceLabel = ev.data.deviceLabel;
+        if (ev.data.notice) {
+          this.pipeline.notice = ev.data.notice;
+        }
+        break;
+
+      case "progress":
+        this.pipeline.stage = "multipass";
+        this.pipeline.passNumber = ev.data.passNumber;
+        this.pipeline.totalPasses = ev.data.totalPasses;
+        this.pipeline.percent = ev.data.percent;
+        this.pipeline.speedXrt = ev.data.speedXrt;
+        this.pipeline.passLabel = ev.data.label;
+        this.pipeline.deviceLabel = ev.data.deviceLabel;
+        break;
+
+      case "passCompleted":
+        if (this.activeProject && this.activeProject.summary.id === ev.data.projectId) {
+          const incoming = ev.data.pass;
+          const rest = this.activeProject.passes.filter(
+            (p) => p.passNumber !== incoming.passNumber,
+          );
+          const merged = [...rest, incoming].sort((a, b) => a.passNumber - b.passNumber);
+          this.activeProject.passes = merged;
+          this.activeProject.summary.extraPassCount = merged.length;
+        }
+        break;
+
+      case "completed":
+        this.pipeline.active = false;
+        this.pipeline.stage = "completed";
+        this.pipeline.percent = 100;
+        this.lastBundlePath = ev.data.bundlePath;
+        this.summaryIncludeExtraPasses = true;
+        this.showToast(
+          `готово · всего ${pluralizePasses(ev.data.totalPasses)}`,
+          "success",
+        );
+        // Reload fresh passes list for active project and sidebar summary
+        if (this.activeProject && this.activeProject.summary.id === ev.data.projectId) {
+          void api.getProject(ev.data.projectId).then((fresh) => {
+            if (fresh && this.activeProject?.summary.id === fresh.summary.id) {
+              this.activeProject.passes = fresh.passes;
+              this.activeProject.summary = fresh.summary;
+            }
+          });
+        }
+        void api.listProjects().then((list) => {
+          this.projects = list;
+        });
+        break;
+
+      case "cancelled":
+        this.pipeline.active = false;
+        this.pipeline.stage = "";
+        this.showToast("дополнительные прогоны остановлены", "info");
+        break;
+
+      case "failed":
+        this.pipeline.active = false;
+        this.pipeline.error = ev.data.message;
+        this.showToast(ev.data.message, "error");
+        break;
+    }
+  }
+
+  async exportMultipassFile(): Promise<void> {
+    if (!this.activeProject || this.activeProject.segments.length === 0) return;
+    try {
+      const dest = await api.pickMultipassExportDestination(this.activeProject.summary.title);
+      if (!dest) return;
+      await api.exportMultipassBundle(this.activeProject.summary.id, dest);
+      this.showToast("общий файл прогонов сохранён", "success");
+    } catch (err) {
+      this.showToast(api.extractErrorMessage(err), "error");
+    }
+  }
+
+  // --- AI Provider & Streaming Summary ---
+
+  async persistAiSettings(next: AiSettings): Promise<void> {
+    try {
+      this.aiSettings = await api.saveAiSettings(next);
+    } catch (err) {
+      this.showToast(api.extractErrorMessage(err), "error");
+    }
+  }
+
+  async refreshAiModels(
+    baseUrlOverride?: string,
+    apiKeyOverride?: string,
+  ): Promise<AiModelInfo[]> {
+    const baseUrl = (baseUrlOverride ?? this.aiSettings.baseUrl).trim();
+    const apiKey = apiKeyOverride ?? this.aiSettings.apiKey;
+    if (!baseUrl) {
+      this.aiConnectionStatus = { ok: false, message: "укажите адрес api (base url)" };
+      return [];
+    }
+
+    this.aiModelsLoading = true;
+    try {
+      const list = await api.fetchAiModels(baseUrl, apiKey);
+      this.aiModels = list;
+      if (!this.aiSettings.modelName.trim() && list.length > 0) {
+        await this.persistAiSettings({ ...this.aiSettings, baseUrl, apiKey, modelName: list[0].id });
+      }
+      this.aiConnectionStatus = {
+        ok: true,
+        message:
+          list.length > 0
+            ? `список обновлён · моделей: ${list.length}`
+            : "подключено · сервер вернул пустой список моделей",
+      };
+      return list;
+    } catch (err) {
+      const msg = api.extractErrorMessage(err);
+      this.aiConnectionStatus = { ok: false, message: msg };
+      this.showToast(msg, "error");
+      return [];
+    } finally {
+      this.aiModelsLoading = false;
+    }
+  }
+
+  async checkAiConnection(
+    baseUrlOverride?: string,
+    apiKeyOverride?: string,
+    modelNameOverride?: string,
+  ): Promise<ConnectionTestResult | null> {
+    const baseUrl = (baseUrlOverride ?? this.aiSettings.baseUrl).trim();
+    const apiKey = apiKeyOverride ?? this.aiSettings.apiKey;
+    const modelName = (modelNameOverride ?? this.aiSettings.modelName).trim();
+
+    this.aiTesting = true;
+    try {
+      const res = await api.testAiConnection(baseUrl, apiKey, modelName || null);
+      this.aiModels = res.models;
+      this.aiConnectionStatus = {
+        ok: res.ok,
+        message: res.message,
+        latencyMs: res.latencyMs,
+      };
+      if (!modelName && res.models.length > 0) {
+        await this.persistAiSettings({
+          ...this.aiSettings,
+          baseUrl,
+          apiKey,
+          modelName: res.models[0].id,
+        });
+      }
+      return res;
+    } catch (err) {
+      const msg = api.extractErrorMessage(err);
+      this.aiConnectionStatus = { ok: false, message: msg };
+      return null;
+    } finally {
+      this.aiTesting = false;
+    }
+  }
+
+  async startSummarization(): Promise<void> {
+    if (!this.activeProject || this.activeProject.segments.length === 0) {
+      this.showToast("сначала выполните расшифровку митапа", "info");
+      return;
+    }
+    if (!this.isAiConfigured) {
+      this.showToast("укажите адрес api и модель в настройках ии", "info");
+      this.openSettings("ai");
+      return;
+    }
+    if (this.summaryStreaming) return;
+
+    const projectId = this.activeProject.summary.id;
+    const useExtraPasses =
+      this.summaryIncludeExtraPasses && this.activeProject.passes.length > 0;
+    const hint = this.summaryFocusHint.trim() || null;
+
+    this.rightPaneView = "summary";
+    this.summaryStreaming = true;
+    this.summaryStreamingProjectId = projectId;
+    this.summaryStreamText = "";
+    this.summaryStreamModel = this.aiSettings.modelName.trim();
+    this.summaryError = null;
+
+    try {
+      const record = await api.summarizeProject(
+        projectId,
+        useExtraPasses,
+        this.summaryIncludeVocab,
+        hint,
+        (ev) => this.handleSummaryEvent(ev),
+      );
+      if (this.activeProject && this.activeProject.summary.id === projectId) {
+        this.activeProject.aiSummary = record;
+        this.activeProject.summary.hasAiSummary = true;
+      }
+      this.projects = this.projects.map((p) =>
+        p.id === projectId ? { ...p, hasAiSummary: true } : p,
+      );
+    } catch (err) {
+      const msg = api.extractErrorMessage(err);
+      if (!msg.includes("остановлен") && !msg.includes("отменен")) {
+        this.summaryError = msg;
+        this.showToast(msg, "error");
+      }
+    } finally {
+      this.summaryStreaming = false;
+      this.summaryStreamingProjectId = null;
+    }
+  }
+
+  async stopSummarization(): Promise<void> {
+    try {
+      await api.cancelSummarization();
+      this.showToast("останавливаем генерацию саммари", "info");
+    } catch (err) {
+      this.showToast(api.extractErrorMessage(err), "error");
+    }
+  }
+
+  private handleSummaryEvent(ev: SummaryEvent): void {
+    switch (ev.event) {
+      case "started":
+        this.summaryStreaming = true;
+        this.summaryStreamModel = ev.data.modelName;
+        this.summaryError = null;
+        break;
+
+      case "delta":
+        if (this.summaryStreamingProjectId === ev.data.projectId) {
+          this.summaryStreamText += ev.data.chunk;
+        }
+        break;
+
+      case "completed":
+        this.summaryStreaming = false;
+        this.summaryStreamingProjectId = null;
+        if (this.activeProject && this.activeProject.summary.id === ev.data.projectId) {
+          this.activeProject.aiSummary = ev.data.summary;
+          this.activeProject.summary.hasAiSummary = true;
+        }
+        this.summaryStreamText = ev.data.summary.contentMd;
+        this.showToast("саммари готово", "success");
+        void api.listProjects().then((list) => {
+          this.projects = list;
+        });
+        break;
+
+      case "cancelled":
+        this.summaryStreaming = false;
+        this.summaryStreamingProjectId = null;
+        this.showToast("генерация саммари остановлена", "info");
+        break;
+
+      case "failed":
+        this.summaryStreaming = false;
+        this.summaryStreamingProjectId = null;
+        this.summaryError = ev.data.message;
+        break;
+    }
+  }
+
+  async exportProjectSummary(format: SummaryExportFormat): Promise<void> {
+    if (!this.activeProject?.aiSummary) return;
+    try {
+      const dest = await api.pickSummaryExportDestination(
+        this.activeProject.summary.title,
+        format,
+      );
+      if (!dest) return;
+      await api.exportSummary(this.activeProject.summary.id, format, dest);
+      this.showToast(`саммари сохранено в .${format}`, "success");
+    } catch (err) {
+      this.showToast(api.extractErrorMessage(err), "error");
+    }
+  }
+
+  // --- Settings, Models & Vocabulary ---
 
   async persistSettings(next: AppSettings): Promise<void> {
     try {

@@ -4,6 +4,55 @@ export type DecodeMode = "greedy" | "beamSearch";
 
 export type ExportFormat = "srt" | "vtt" | "txt" | "md" | "json";
 
+export type SummaryExportFormat = "md" | "txt";
+
+export interface AiSettings {
+  baseUrl: string;
+  apiKey: string;
+  modelName: string;
+  systemPromptPreset: string;
+  temperature: number;
+}
+
+export interface AiModelInfo {
+  id: string;
+  ownedBy: string | null;
+}
+
+export interface ConnectionTestResult {
+  ok: boolean;
+  latencyMs: number;
+  modelsCount: number;
+  models: AiModelInfo[];
+  message: string;
+}
+
+export interface TranscriptPass {
+  id: string;
+  projectId: string;
+  passNumber: number;
+  label: string;
+  paramsSummary: string;
+  segments: DialogueSegment[];
+  createdAt: number;
+}
+
+export interface ProjectSummaryRecord {
+  projectId: string;
+  modelName: string;
+  preset: string;
+  includeExtraPasses: boolean;
+  customInstructions: string | null;
+  contentMd: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface MultipassBundleInfo {
+  bundlePath: string;
+  content: string;
+}
+
 export type DevicePreference =
   | { mode: "auto" }
   | { mode: "cpu" }
@@ -114,6 +163,8 @@ export interface ProjectSummary {
   deviceLabel: string | null;
   segmentCount: number;
   speakerCount: number;
+  extraPassCount: number;
+  hasAiSummary: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -122,6 +173,8 @@ export interface ProjectDetail {
   summary: ProjectSummary;
   speakers: SpeakerMeta[];
   segments: DialogueSegment[];
+  passes: TranscriptPass[];
+  aiSummary: ProjectSummaryRecord | null;
 }
 
 export interface SearchHit {
@@ -148,6 +201,7 @@ export interface VocabProfile {
 
 export interface BootstrapState {
   settings: AppSettings;
+  aiSettings: AiSettings;
   hardware: HardwareSummary;
   ffmpeg: FfmpegStatus;
   models: ScannedModel[];
@@ -232,8 +286,13 @@ export interface ActiveDownloadState {
   speedBytesPerSec: number;
 }
 
+export type SettingsTab = "models" | "device" | "recognition" | "ai";
+
+export type RightPaneView = "transcript" | "summary";
+
 export interface PipelineStatus {
   active: boolean;
+  mode: "transcribe" | "multipass";
   projectId: string | null;
   stage: string;
   percent: number;
@@ -241,4 +300,71 @@ export interface PipelineStatus {
   deviceLabel: string;
   notice: string | null;
   error: string | null;
+  passNumber: number | null;
+  totalPasses: number | null;
+  passLabel: string | null;
 }
+
+export type MultiPassEvent =
+  | {
+      event: "stage";
+      data: {
+        projectId: string;
+        passNumber: number;
+        totalPasses: number;
+        stage: string;
+        label: string;
+        deviceLabel: string;
+        notice: string | null;
+      };
+    }
+  | {
+      event: "progress";
+      data: {
+        projectId: string;
+        passNumber: number;
+        totalPasses: number;
+        percent: number;
+        speedXrt: number | null;
+        label: string;
+        deviceLabel: string;
+      };
+    }
+  | {
+      event: "passCompleted";
+      data: { projectId: string; pass: TranscriptPass };
+    }
+  | {
+      event: "completed";
+      data: { projectId: string; totalPasses: number; bundlePath: string };
+    }
+  | {
+      event: "cancelled";
+      data: { projectId: string };
+    }
+  | {
+      event: "failed";
+      data: { projectId: string; message: string };
+    };
+
+export type SummaryEvent =
+  | {
+      event: "started";
+      data: { projectId: string; modelName: string };
+    }
+  | {
+      event: "delta";
+      data: { projectId: string; chunk: string };
+    }
+  | {
+      event: "completed";
+      data: { projectId: string; summary: ProjectSummaryRecord };
+    }
+  | {
+      event: "cancelled";
+      data: { projectId: string };
+    }
+  | {
+      event: "failed";
+      data: { projectId: string; message: string };
+    };

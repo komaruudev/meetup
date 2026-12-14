@@ -1,19 +1,38 @@
 <script lang="ts">
   import { mediaAssetUrl } from "../api";
-  import { formatTimestamp, speakerTheme } from "../format";
+  import { formatTimestamp, mediaExtension, speakerTheme } from "../format";
   import { appStore } from "../state.svelte";
 
   let videoEl = $state<HTMLVideoElement | null>(null);
   let volume = $state(1);
-  let isAudioOnly = $state(false);
+  let muted = $state(false);
+  let isAudioOnlyExt = $state(false);
+  let hasVisualTrack = $state(true);
+  let mediaLoadFailed = $state(false);
+
   let editingTitle = $state(false);
   let titleDraft = $state("");
 
+  // Inline speaker rename directly from the left speaker strip
+  let renamingSpeakerId = $state<number | null>(null);
+  let speakerDraft = $state("");
+
+  // Timeline hover preview state
+  let hoverRatio = $state<number | null>(null);
+
   const speeds = [1, 1.25, 1.5, 2];
+  const waveHeights = [26, 44, 62, 38, 78, 52, 88, 64, 96, 58, 80, 42, 66, 36, 50, 30, 46];
 
   let mediaSrc = $derived(
     appStore.activeProject ? mediaAssetUrl(appStore.activeProject.summary.mediaPath) : "",
   );
+
+  let fileExtBadge = $derived.by(() => {
+    const ext = mediaExtension(appStore.activeProject?.summary.mediaPath ?? "");
+    return ext ? ext.toUpperCase() : "MEDIA";
+  });
+
+  let showGlassPlaceholder = $derived(isAudioOnlyExt || !hasVisualTrack || mediaLoadFailed);
 
   let effectiveDurationMs = $derived(
     Math.max(appStore.durationMs, appStore.activeProject?.summary.durationMs ?? 0, 1),
@@ -23,13 +42,30 @@
     Math.min(100, Math.max(0, (appStore.currentTimeMs / effectiveDurationMs) * 100)),
   );
 
-  // Check audio-only extension for calm visual placeholder
-  $effect(() => {
-    const path = appStore.activeProject?.summary.mediaPath.toLowerCase() ?? "";
-    isAudioOnly = /\.(mp3|wav|m4a|flac|ogg|opus)$/.test(path);
+  let hoverTimeMs = $derived(
+    hoverRatio === null ? null : Math.round(hoverRatio * effectiveDurationMs),
+  );
+
+  let hoverSpeakerLabel = $derived.by(() => {
+    if (hoverTimeMs === null || !appStore.activeProject) return null;
+    for (const seg of appStore.activeProject.segments) {
+      if (hoverTimeMs >= seg.startMs && hoverTimeMs <= seg.endMs) {
+        return appStore.speakerNameMap.get(seg.speakerId) ?? `спикер ${seg.speakerId}`;
+      }
+    }
+    return null;
   });
 
-  // React to seek requests from transcript word/timestamp clicks
+  // Reset media display flags whenever active project path changes
+  $effect(() => {
+    const path = appStore.activeProject?.summary.mediaPath.toLowerCase() ?? "";
+    isAudioOnlyExt = /\.(mp3|wav|m4a|flac|ogg|opus)$/.test(path);
+    hasVisualTrack = !isAudioOnlyExt;
+    mediaLoadFailed = false;
+    renamingSpeakerId = null;
+  });
+
+  // React to seek requests from transcript or AI summary clickable timestamps
   $effect(() => {
     const targetMs = appStore.seekRequestMs;
     if (targetMs !== null && videoEl) {
@@ -46,9 +82,11 @@
   });
 
   function togglePlay() {
-    if (!videoEl) return;
+    if (!videoEl || mediaLoadFailed) return;
     if (videoEl.paused) {
-      void videoEl.play();
+      void videoEl.play().catch(() => {
+        mediaLoadFailed = true;
+      });
     } else {
       videoEl.pause();
     }
@@ -56,7 +94,10 @@
 
   function skipSeconds(deltaSec: number) {
     if (!videoEl) return;
-    const next = Math.max(0, Math.min(videoEl.duration || effectiveDurationMs / 1000, videoEl.currentTime + deltaSec));
+    const maxSec = Number.isFinite(videoEl.duration) && videoEl.duration > 0
+      ? videoEl.duration
+      : effectiveDurationMs / 1000;
+    const next = Math.max(0, Math.min(maxSec, videoEl.currentTime + deltaSec));
     videoEl.currentTime = next;
     appStore.currentTimeMs = Math.round(next * 1000);
   }
@@ -70,8 +111,13 @@
     const target = ev.currentTarget as HTMLDivElement;
     const rect = target.getBoundingClientRect();
     const ratio = Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width));
-    const ms = Math.round(ratio * effectiveDurationMs);
-    appStore.requestSeek(ms);
+    appStore.requestSeek(Math.round(ratio * effectiveDurationMs));
+  }
+
+  function handleTimelineMove(ev: MouseEvent) {
+    const target = ev.currentTarget as HTMLDivElement;
+    const rect = target.getBoundingClientRect();
+    hoverRatio = Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width));
   }
 
   function handleTimeUpdate() {
@@ -84,13 +130,36 @@
     if (Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
       appStore.durationMs = Math.round(videoEl.duration * 1000);
     }
+    if (!isAudioOnlyExt && videoEl.videoWidth === 0) {
+      hasVisualTrack = false;
+    } else if (videoEl.videoWidth > 0) {
+      hasVisualTrack = true;
+    }
+  }
+
+  function handleMediaError() {
+    mediaLoadFailed = true;
+    appStore.isPlaying = false;
   }
 
   function handleVolumeInput(ev: Event) {
     const val = Number((ev.currentTarget as HTMLInputElement).value);
     volume = val;
+    muted = val === 0;
     if (videoEl) {
       videoEl.volume = val;
+      videoEl.muted = muted;
+    }
+  }
+
+  function toggleMute() {
+    muted = !muted;
+    if (videoEl) {
+      videoEl.muted = muted;
+      if (!muted && volume === 0) {
+        volume = 0.8;
+        videoEl.volume = 0.8;
+      }
     }
   }
 
@@ -108,6 +177,18 @@
     }
   }
 
+  function startRenameSpeaker(speakerId: number) {
+    renamingSpeakerId = speakerId;
+    speakerDraft = appStore.speakerNameMap.get(speakerId) ?? `спикер ${speakerId}`;
+  }
+
+  async function commitSpeakerRename() {
+    if (renamingSpeakerId === null) return;
+    const id = renamingSpeakerId;
+    renamingSpeakerId = null;
+    await appStore.updateSpeakerName(id, speakerDraft);
+  }
+
   async function handleRetranscribe() {
     if (!appStore.activeProject || appStore.pipeline.active) return;
     await appStore.startMediaTranscription(
@@ -118,10 +199,12 @@
 </script>
 
 {#if appStore.activeProject}
-  <section class="flex flex-col gap-3.5 min-w-0">
-    <!-- Zero-copy hardware-accelerated 16:9 media stage (no heavy backdrop-blur directly over video) -->
-    <div class="glass-panel-lite rounded-3xl p-3 flex flex-col gap-3">
-      <div class="relative aspect-video w-full overflow-hidden rounded-2xl bg-[#07090E]">
+  <section class="flex flex-col gap-3.5 min-w-0 pb-20">
+    <!-- Zero-copy hardware-accelerated 16:9 media stage (GPU-safe: no backdrop-blur stacked over video) -->
+    <div class="glass-panel-lite rounded-[24px] p-3 flex flex-col gap-3">
+      <div
+        class="relative aspect-video w-full overflow-hidden rounded-[18px] bg-[#06090F] border border-white/[0.07]"
+      >
         <!-- svelte-ignore a11y_media_has_caption -->
         <video
           bind:this={videoEl}
@@ -131,79 +214,133 @@
           onclick={togglePlay}
           ontimeupdate={handleTimeUpdate}
           onloadedmetadata={handleLoadedMetadata}
+          onerror={handleMediaError}
           onplay={() => (appStore.isPlaying = true)}
           onpause={() => (appStore.isPlaying = false)}
           onended={() => (appStore.isPlaying = false)}
           class="h-full w-full object-contain cursor-pointer"
-          class:opacity-0={isAudioOnly}
+          class:opacity-0={showGlassPlaceholder}
         ></video>
 
-        {#if isAudioOnly}
+        <!-- Calm frosted audio-waveform placeholder for audio-only or unrendered video codecs -->
+        {#if showGlassPlaceholder}
           <button
             type="button"
             onclick={togglePlay}
-            class="absolute inset-0 flex flex-col items-center justify-center gap-2 text-[#9AA0A6] cursor-pointer"
+            class="absolute inset-0 flex flex-col items-center justify-center gap-4 px-6 text-center cursor-pointer"
+            style="background: radial-gradient(360px 200px at 50% 44%, rgba(168, 199, 250, 0.11), rgba(8, 12, 20, 0.92) 75%);"
           >
-            <div class="h-14 w-14 rounded-2xl bg-white/[0.06] border border-white/10 flex items-center justify-center text-[#A8C7FA]">
-              <svg class="h-6 w-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
-                <path d="M9 18V5l12-2v13" stroke-linecap="round" stroke-linejoin="round" />
-                <circle cx="6" cy="18" r="3" />
-                <circle cx="18" cy="16" r="3" />
-              </svg>
+            <!-- Geometric breathing waveform bars -->
+            <div class="flex items-center justify-center gap-1.5 h-16" aria-hidden="true">
+              {#each waveHeights as h, idx (idx)}
+                <span
+                  class={`w-1 rounded-full bg-[#A8C7FA]/75 calm-transition ${
+                    appStore.isPlaying ? "wave-bar-active" : "opacity-55"
+                  }`}
+                  style={`height: ${Math.round(h * 0.56)}px; animation-delay: ${idx * 75}ms;`}
+                ></span>
+              {/each}
             </div>
-            <span class="text-[13px]">аудиозапись митапа</span>
+
+            <div class="flex flex-col items-center gap-1.5">
+              <div class="flex items-center gap-2">
+                <span class="font-mono-tabular text-[10.5px] rounded-full bg-white/[0.08] border border-white/[0.12] px-2.5 py-0.5 text-[#A8C7FA]">
+                  {fileExtBadge}
+                </span>
+                <span class="text-[13px] text-[#E8EAED]">
+                  {#if mediaLoadFailed}
+                    кодек не воспроизводится в окне
+                  {:else if isAudioOnlyExt}
+                    аудиозапись митапа
+                  {:else}
+                    аудиодорожка без видеопотока
+                  {/if}
+                </span>
+              </div>
+
+              <p class="text-[11.5px] text-[#9AA0A6] max-w-[38ch]">
+                {#if mediaLoadFailed}
+                  ffmpeg обрабатывает файл напрямую — расшифровка и саммари доступны полностью
+                {:else}
+                  нажмите здесь или на кнопку ниже для воспроизведения
+                {/if}
+              </p>
+            </div>
           </button>
         {/if}
       </div>
 
-      <!-- Speaker-colored timeline scrubber -->
+      <!-- Cleaner speaker timeline scrubber with hover timestamp preview -->
       <div class="px-1 flex flex-col gap-2">
-        <div
-          role="slider"
-          tabindex="0"
-          aria-label="временная шкала"
-          aria-valuemin={0}
-          aria-valuemax={effectiveDurationMs}
-          aria-valuenow={appStore.currentTimeMs}
-          onclick={handleTimelineClick}
-          onkeydown={(e) => {
-            if (e.key === "ArrowLeft") skipSeconds(-5);
-            if (e.key === "ArrowRight") skipSeconds(5);
-          }}
-          class="relative h-3 w-full rounded-full bg-white/[0.07] overflow-hidden cursor-pointer group"
-        >
-          <!-- Speaker turn segments rendered proportionally -->
-          {#each appStore.activeProject.segments as seg (seg.id)}
-            {@const left = Math.min(100, (seg.startMs / effectiveDurationMs) * 100)}
-            {@const width = Math.max(0.35, ((seg.endMs - seg.startMs) / effectiveDurationMs) * 100)}
-            {@const theme = speakerTheme(seg.speakerId)}
+        <div class="relative">
+          {#if hoverRatio !== null && hoverTimeMs !== null}
             <div
-              class="absolute top-0 bottom-0 opacity-55 group-hover:opacity-80 calm-transition"
-              style="left: {left}%; width: {width}%; background-color: {theme.dot};"
+              class="pointer-events-none absolute -top-8 -translate-x-1/2 z-10 rounded-full bg-[#141A27]/95 border border-white/15 px-2.5 py-0.5 flex items-center gap-1.5 shadow-lg whitespace-nowrap"
+              style="left: {Math.min(92, Math.max(8, hoverRatio * 100))}%;"
+            >
+              <span class="font-mono-tabular text-[11px] text-[#E8EAED]">
+                {formatTimestamp(hoverTimeMs)}
+              </span>
+              {#if hoverSpeakerLabel}
+                <span class="text-[10.5px] text-[#9AA0A6] max-w-[110px] truncate">
+                  · {hoverSpeakerLabel}
+                </span>
+              {/if}
+            </div>
+          {/if}
+
+          <div
+            role="slider"
+            tabindex="0"
+            aria-label="временная шкала"
+            aria-valuemin={0}
+            aria-valuemax={effectiveDurationMs}
+            aria-valuenow={appStore.currentTimeMs}
+            onclick={handleTimelineClick}
+            onmousemove={handleTimelineMove}
+            onmouseleave={() => (hoverRatio = null)}
+            onkeydown={(e) => {
+              if (e.key === "ArrowLeft") skipSeconds(-5);
+              if (e.key === "ArrowRight") skipSeconds(5);
+            }}
+            class="group py-2 cursor-pointer outline-none"
+          >
+            <div class="relative h-1.5 group-hover:h-2 w-full rounded-full bg-white/[0.09] overflow-hidden calm-transition">
+              <!-- Speaker segments -->
+              {#each appStore.activeProject.segments as seg (seg.id)}
+                {@const left = Math.min(100, (seg.startMs / effectiveDurationMs) * 100)}
+                {@const width = Math.max(0.35, ((seg.endMs - seg.startMs) / effectiveDurationMs) * 100)}
+                {@const theme = speakerTheme(seg.speakerId)}
+                <div
+                  class="absolute top-0 bottom-0 opacity-60 group-hover:opacity-85 calm-transition"
+                  style="left: {left}%; width: {width}%; background-color: {theme.dot};"
+                ></div>
+              {/each}
+
+              <!-- Played subtle veil -->
+              <div
+                class="absolute top-0 bottom-0 left-0 bg-white/18 pointer-events-none"
+                style="width: {progressPct}%"
+              ></div>
+            </div>
+
+            <!-- Playhead indicator -->
+            <div
+              class="pointer-events-none absolute top-1/2 -translate-y-1/2 -translate-x-1/2 h-3 w-3 rounded-full bg-[#E8EAED] border-2 border-[#090D14] shadow opacity-85 group-hover:opacity-100 group-hover:scale-110 calm-transition"
+              style="left: {progressPct}%;"
             ></div>
-          {/each}
-
-          <!-- Soft played progress overlay -->
-          <div
-            class="absolute top-0 bottom-0 left-0 bg-white/15 pointer-events-none"
-            style="width: {progressPct}%"
-          ></div>
-
-          <!-- Playhead needle -->
-          <div
-            class="absolute top-0 bottom-0 w-0.5 bg-[#E8EAED] pointer-events-none"
-            style="left: {progressPct}%"
-          ></div>
+          </div>
         </div>
 
-        <!-- Floating frosted glass playback pill -->
-        <div class="glass-floating rounded-full px-3 py-1.5 flex items-center justify-between gap-2">
+        <!-- Floating frosted playback pill -->
+        <div class="rounded-full bg-white/[0.05] border border-white/[0.11] px-2.5 py-1.5 flex items-center justify-between gap-2 shadow-[inset_0_1px_0_rgba(255,255,255,0.09)]">
           <div class="flex items-center gap-1">
             <button
               type="button"
               onclick={() => skipSeconds(-5)}
+              disabled={mediaLoadFailed}
               title="назад 5 сек"
-              class="h-8 w-8 rounded-full flex items-center justify-center text-[#9AA0A6] hover:text-[#E8EAED] hover:bg-white/10 calm-transition cursor-pointer"
+              class="h-8 w-8 rounded-full flex items-center justify-center text-[#9AA0A6] hover:text-[#E8EAED] hover:bg-white/[0.09] disabled:opacity-35 calm-transition cursor-pointer"
             >
               <span class="font-mono-tabular text-[11px]">-5</span>
             </button>
@@ -211,17 +348,18 @@
             <button
               type="button"
               onclick={togglePlay}
+              disabled={mediaLoadFailed}
               aria-label={appStore.isPlaying ? "пауза" : "воспроизвести"}
-              class="h-8 w-8 rounded-full bg-[#A8C7FA] text-[#0B0E14] flex items-center justify-center hover:bg-[#bdd5fc] calm-transition cursor-pointer"
+              class="glass-btn-primary h-8 w-8 rounded-full flex items-center justify-center disabled:opacity-40 cursor-pointer"
             >
               {#if appStore.isPlaying}
                 <svg class="h-3.5 w-3.5" viewBox="0 0 16 16" fill="currentColor">
-                  <rect x="3.5" y="3" width="3" height="10" rx="1" />
-                  <rect x="9.5" y="3" width="3" height="10" rx="1" />
+                  <rect x="3.8" y="3" width="2.8" height="10" rx="1" />
+                  <rect x="9.4" y="3" width="2.8" height="10" rx="1" />
                 </svg>
               {:else}
                 <svg class="h-3.5 w-3.5 ml-0.5" viewBox="0 0 16 16" fill="currentColor">
-                  <path d="M4.5 3.2l8.2 4.8-8.2 4.8V3.2z" />
+                  <path d="M4.5 3.1l8.3 4.9-8.3 4.9V3.1z" />
                 </svg>
               {/if}
             </button>
@@ -229,28 +367,47 @@
             <button
               type="button"
               onclick={() => skipSeconds(5)}
+              disabled={mediaLoadFailed}
               title="вперёд 5 сек"
-              class="h-8 w-8 rounded-full flex items-center justify-center text-[#9AA0A6] hover:text-[#E8EAED] hover:bg-white/10 calm-transition cursor-pointer"
+              class="h-8 w-8 rounded-full flex items-center justify-center text-[#9AA0A6] hover:text-[#E8EAED] hover:bg-white/[0.09] disabled:opacity-35 calm-transition cursor-pointer"
             >
               <span class="font-mono-tabular text-[11px]">+5</span>
             </button>
           </div>
 
-          <!-- Tabular time readout -->
           <div class="font-mono-tabular text-[12px] text-[#E8EAED] flex items-center gap-1.5">
             <span>{formatTimestamp(appStore.currentTimeMs)}</span>
-            <span class="text-[#9AA0A6]/60">/</span>
+            <span class="text-[#9AA0A6]/50">/</span>
             <span class="text-[#9AA0A6]">{formatTimestamp(effectiveDurationMs)}</span>
           </div>
 
-          <div class="flex items-center gap-2">
+          <div class="flex items-center gap-1.5">
             <button
               type="button"
               onclick={cycleSpeed}
               title="скорость воспроизведения"
-              class="font-mono-tabular text-[11px] rounded-full px-2.5 py-1 bg-white/[0.07] hover:bg-white/[0.12] text-[#E8EAED] calm-transition cursor-pointer"
+              class="font-mono-tabular text-[11px] rounded-full px-2.5 py-1 bg-white/[0.06] border border-white/[0.08] hover:bg-white/[0.11] text-[#E8EAED] calm-transition cursor-pointer"
             >
               {appStore.playbackRate}x
+            </button>
+
+            <button
+              type="button"
+              onclick={toggleMute}
+              aria-label={muted ? "включить звук" : "выключить звук"}
+              class="hidden xl:flex h-7 w-7 rounded-full items-center justify-center text-[#9AA0A6] hover:text-[#E8EAED] hover:bg-white/[0.08] calm-transition cursor-pointer"
+            >
+              {#if muted || volume === 0}
+                <svg class="h-3.5 w-3.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+                  <path d="M3 6.2h2.6L9 3.5v9L5.6 9.8H3V6.2z" stroke-linejoin="round" />
+                  <path d="M11.5 6.2l3 3.6M14.5 6.2l-3 3.6" stroke-linecap="round" />
+                </svg>
+              {:else}
+                <svg class="h-3.5 w-3.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+                  <path d="M3 6.2h2.6L9 3.5v9L5.6 9.8H3V6.2z" stroke-linejoin="round" />
+                  <path d="M11.5 5.6a3.4 3.4 0 010 4.8" stroke-linecap="round" />
+                </svg>
+              {/if}
             </button>
 
             <input
@@ -258,18 +415,18 @@
               min="0"
               max="1"
               step="0.05"
-              value={volume}
+              value={muted ? 0 : volume}
               oninput={handleVolumeInput}
               aria-label="громкость"
-              class="calm-slider w-16 hidden xl:block"
+              class="calm-slider w-14 hidden xl:block"
             />
           </div>
         </div>
       </div>
     </div>
 
-    <!-- Project info & speaker legend card -->
-    <div class="glass-panel rounded-3xl p-4 flex flex-col gap-3">
+    <!-- Clean unified project meta & speakers card (flat hairlines, zero nested boxes) -->
+    <div class="glass-panel-lite rounded-[24px] p-4 flex flex-col gap-3">
       <div class="flex items-start justify-between gap-3">
         <div class="min-w-0 flex-1">
           {#if editingTitle}
@@ -281,29 +438,52 @@
                 if (e.key === "Enter") void commitTitle();
                 if (e.key === "Escape") editingTitle = false;
               }}
-              class="w-full rounded-xl bg-white/[0.08] border border-[#A8C7FA]/50 px-2.5 py-1 text-[14px] text-[#E8EAED] outline-none"
+              class="glass-input w-full rounded-[12px] px-3 py-1.5 text-[14px]"
             />
           {:else}
             <button
               type="button"
               onclick={startEditTitle}
               title="переименовать митап"
-              class="text-left text-[15px] font-medium text-[#E8EAED] hover:text-[#A8C7FA] calm-transition truncate block w-full cursor-pointer"
+              class="group text-left text-[15px] font-medium text-[#E8EAED] hover:text-[#A8C7FA] calm-transition flex items-center gap-2 max-w-full cursor-pointer"
             >
-              {appStore.activeProject.summary.title}
+              <span class="truncate">{appStore.activeProject.summary.title}</span>
+              <svg
+                class="h-3.5 w-3.5 text-[#9AA0A6] opacity-0 group-hover:opacity-100 calm-transition shrink-0"
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.5"
+              >
+                <path d="M11.2 2.8l2 2L5.5 12.5H3.5v-2l7.7-7.7z" stroke-linejoin="round" />
+              </svg>
             </button>
           {/if}
 
-          <div class="mt-1 flex flex-wrap items-center gap-2 text-[12px] text-[#9AA0A6]">
+          <div class="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-[#9AA0A6]">
             {#if appStore.activeProject.summary.modelName}
-              <span class="font-mono-tabular text-[11px] bg-white/[0.06] rounded-full px-2 py-0.5">
+              <span class="font-mono-tabular bg-white/[0.06] border border-white/[0.08] rounded-full px-2.5 py-0.5">
                 {appStore.activeProject.summary.modelName}
               </span>
             {/if}
             {#if appStore.activeProject.summary.deviceLabel}
-              <span class="font-mono-tabular text-[11px] bg-white/[0.06] rounded-full px-2 py-0.5">
+              <span class="font-mono-tabular bg-white/[0.06] border border-white/[0.08] rounded-full px-2.5 py-0.5">
                 {appStore.activeProject.summary.deviceLabel}
               </span>
+            {/if}
+            {#if appStore.completedPassCount > 0}
+              <span class="font-mono-tabular bg-[#A8C7FA]/10 border border-[#A8C7FA]/25 text-[#A8C7FA] rounded-full px-2.5 py-0.5">
+                прогонов: {appStore.completedPassCount}
+              </span>
+            {/if}
+            {#if appStore.activeProject.aiSummary}
+              <button
+                type="button"
+                onclick={() => (appStore.rightPaneView = "summary")}
+                class="bg-[#81C995]/12 border border-[#81C995]/28 text-[#81C995] rounded-full px-2.5 py-0.5 hover:bg-[#81C995]/20 calm-transition cursor-pointer"
+              >
+                саммари готово
+              </button>
             {/if}
           </div>
         </div>
@@ -312,24 +492,63 @@
           type="button"
           disabled={appStore.pipeline.active}
           onclick={handleRetranscribe}
-          class="glass-chip rounded-full px-3 py-1 text-[12px] text-[#9AA0A6] hover:text-[#E8EAED] disabled:opacity-40 shrink-0 cursor-pointer"
+          title="повторить основную расшифровку с нуля"
+          class="glass-chip rounded-full px-3 py-1.5 text-[12px] text-[#9AA0A6] hover:text-[#E8EAED] disabled:opacity-35 shrink-0 cursor-pointer flex items-center gap-1.5"
         >
-          перезапустить
+          <svg class="h-3.5 w-3.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+            <path d="M13 8a5 5 0 11-1.4-3.5" stroke-linecap="round" />
+            <path d="M13 3.2v2.6h-2.6" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>перезапустить</span>
         </button>
       </div>
 
       {#if appStore.activeProject.speakers.length > 0}
-        <div class="flex flex-wrap gap-1.5 pt-1 border-t border-white/[0.06]">
-          {#each appStore.activeProject.speakers as spk (spk.speakerId)}
-            {@const theme = speakerTheme(spk.speakerId)}
-            <span
-              class="rounded-full px-2.5 py-0.5 text-[12px] flex items-center gap-1.5"
-              style="background: {theme.bg}; border: 1px solid {theme.border}; color: {theme.text};"
-            >
-              <span class="h-1.5 w-1.5 rounded-full" style="background: {theme.dot};"></span>
-              <span>{spk.displayName}</span>
-            </span>
-          {/each}
+        <div class="pt-3 border-t border-white/[0.07] flex flex-col gap-2.5">
+          <div class="flex flex-wrap items-center gap-1.5">
+            {#each appStore.activeProject.speakers as spk (spk.speakerId)}
+              {@const theme = speakerTheme(spk.speakerId)}
+              <button
+                type="button"
+                onclick={() => startRenameSpeaker(spk.speakerId)}
+                title="нажмите, чтобы переименовать спикера"
+                class="rounded-full px-2.5 py-1 text-[12px] flex items-center gap-1.5 hover:brightness-110 calm-transition cursor-pointer"
+                style="background: {theme.bg}; border: 1px solid {theme.border}; color: {theme.text};"
+              >
+                <span class="h-1.5 w-1.5 rounded-full" style="background: {theme.dot};"></span>
+                <span>{spk.displayName}</span>
+              </button>
+            {/each}
+          </div>
+
+          {#if renamingSpeakerId !== null}
+            <div class="flex items-center gap-2 pt-1">
+              <input
+                type="text"
+                bind:value={speakerDraft}
+                placeholder={`имя для спикера ${renamingSpeakerId}`}
+                onkeydown={(e) => {
+                  if (e.key === "Enter") void commitSpeakerRename();
+                  if (e.key === "Escape") renamingSpeakerId = null;
+                }}
+                class="glass-input flex-1 rounded-full px-3 py-1 text-[12.5px]"
+              />
+              <button
+                type="button"
+                onclick={commitSpeakerRename}
+                class="glass-btn-primary rounded-full px-3 py-1 text-[12px] font-medium cursor-pointer"
+              >
+                сохранить
+              </button>
+              <button
+                type="button"
+                onclick={() => (renamingSpeakerId = null)}
+                class="text-[12px] text-[#9AA0A6] hover:text-[#E8EAED] px-1.5 cursor-pointer"
+              >
+                отмена
+              </button>
+            </div>
+          {/if}
         </div>
       {/if}
     </div>

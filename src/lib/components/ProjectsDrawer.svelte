@@ -30,17 +30,24 @@
   });
 </script>
 
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key === "Escape" && appStore.projectsOpen) {
+      appStore.projectsOpen = false;
+    }
+  }}
+/>
+
 {#if appStore.projectsOpen}
-  <!-- Quiet backdrop -->
   <button
     type="button"
     aria-label="закрыть проекты"
     onclick={() => (appStore.projectsOpen = false)}
-    class="fixed inset-0 z-40 bg-black/40 cursor-default"
+    class="fixed inset-0 z-40 bg-black/45 cursor-default"
   ></button>
 
   <aside
-    class="glass-floating fixed top-14 left-4 bottom-4 z-50 w-[370px] max-w-[90vw] rounded-3xl flex flex-col overflow-hidden"
+    class="glass-floating fixed top-14 left-4 bottom-4 z-50 w-[380px] max-w-[90vw] rounded-[24px] flex flex-col overflow-hidden"
   >
     <div class="flex items-center justify-between px-5 py-4 border-b border-white/[0.08]">
       <h2 class="font-display text-[15px] font-medium text-[#E8EAED]">проекты и поиск</h2>
@@ -48,32 +55,58 @@
         type="button"
         onclick={() => (appStore.projectsOpen = false)}
         aria-label="закрыть"
-        class="h-7 w-7 rounded-full flex items-center justify-center text-[#9AA0A6] hover:text-[#E8EAED] hover:bg-white/10 calm-transition cursor-pointer"
+        class="h-7 w-7 rounded-full flex items-center justify-center text-[#9AA0A6] hover:text-[#E8EAED] hover:bg-white/[0.09] calm-transition cursor-pointer"
       >
-        ×
+        <svg class="h-3.5 w-3.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+          <path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6" stroke-linecap="round" />
+        </svg>
       </button>
     </div>
 
     <!-- Global FTS5 search across all past meetups -->
     <div class="px-4 py-3 border-b border-white/[0.06]">
-      <input
-        type="text"
-        bind:value={query}
-        placeholder="поиск по всем расшифровкам"
-        class="w-full rounded-full bg-white/[0.06] border border-white/10 px-3.5 py-2 text-[13px] text-[#E8EAED] placeholder:text-[#9AA0A6]/75 focus:border-[#A8C7FA]/50 outline-none calm-transition"
-      />
+      <div class="relative">
+        <svg
+          class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[#9AA0A6]"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.5"
+        >
+          <circle cx="7" cy="7" r="4.5" />
+          <path d="M10.5 10.5L13.5 13.5" stroke-linecap="round" />
+        </svg>
+        <input
+          type="text"
+          bind:value={query}
+          placeholder="поиск по всем расшифровкам"
+          class="glass-input w-full rounded-full pl-8 pr-8 py-1.5 text-[13px] placeholder:text-[#9AA0A6]/70"
+        />
+        {#if query}
+          <button
+            type="button"
+            onclick={() => (query = "")}
+            aria-label="очистить поиск"
+            class="absolute right-2.5 top-1/2 -translate-y-1/2 h-5 w-5 rounded-full flex items-center justify-center text-[#9AA0A6] hover:text-[#E8EAED] cursor-pointer"
+          >
+            <svg class="h-3 w-3" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
+              <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke-linecap="round" />
+            </svg>
+          </button>
+        {/if}
+      </div>
     </div>
 
-    <div class="flex-1 overflow-y-auto px-3 py-3 flex flex-col gap-2">
+    <div class="flex-1 overflow-y-auto px-3 py-3 flex flex-col gap-1.5">
       {#if query.trim().length > 0}
-        <div class="px-2 text-[11px] text-[#9AA0A6]">
-          {searching ? "поиск..." : `найдено фрагментов: ${hits.length}`}
+        <div class="px-2 pb-1 text-[11px] text-[#9AA0A6]">
+          {searching ? "ищем" : `найдено фрагментов: ${hits.length}`}
         </div>
         {#each hits as hit (hit.segmentId)}
           <button
             type="button"
             onclick={() => appStore.openProject(hit.projectId, hit.startMs)}
-            class="w-full rounded-2xl bg-white/[0.04] border border-white/[0.07] hover:bg-white/[0.09] px-3.5 py-2.5 text-left calm-transition cursor-pointer"
+            class="w-full rounded-[16px] bg-white/[0.035] border border-white/[0.07] hover:bg-white/[0.08] px-3.5 py-2.5 text-left calm-transition cursor-pointer"
           >
             <div class="flex items-center justify-between gap-2">
               <span class="text-[12px] font-medium text-[#A8C7FA] truncate">
@@ -96,10 +129,10 @@
         {#each appStore.projects as proj (proj.id)}
           {@const active = appStore.activeProject?.summary.id === proj.id}
           <div
-            class={`group rounded-2xl border px-3.5 py-3 calm-transition flex items-center justify-between gap-2 ${
+            class={`group rounded-[16px] border px-3.5 py-3 calm-transition flex items-center justify-between gap-2 ${
               active
-                ? "bg-[#A8C7FA]/10 border-[#A8C7FA]/30"
-                : "bg-white/[0.04] border-white/[0.07]"
+                ? "bg-[#A8C7FA]/11 border-[#A8C7FA]/32"
+                : "bg-white/[0.03] border-white/[0.06] hover:bg-white/[0.06]"
             }`}
           >
             <button
@@ -107,21 +140,34 @@
               onclick={() => appStore.openProject(proj.id)}
               class="min-w-0 flex-1 text-left cursor-pointer"
             >
-              <p class="text-[14px] text-[#E8EAED] truncate">{proj.title}</p>
-              <p class="mt-0.5 text-[11px] text-[#9AA0A6] flex items-center gap-1.5">
+              <p class="text-[13.5px] text-[#E8EAED] truncate">{proj.title}</p>
+              <div class="mt-1 text-[11px] text-[#9AA0A6] flex flex-wrap items-center gap-1.5">
                 <span class="font-mono-tabular">{formatTimestamp(proj.durationMs)}</span>
                 <span>·</span>
                 <span>{formatRelativeDate(proj.updatedAt)}</span>
-              </p>
+                {#if proj.extraPassCount > 0}
+                  <span>·</span>
+                  <span class="font-mono-tabular text-[#A8C7FA]">
+                    прогонов: {1 + proj.extraPassCount}
+                  </span>
+                {/if}
+                {#if proj.hasAiSummary}
+                  <span>·</span>
+                  <span class="text-[#81C995]">саммари</span>
+                {/if}
+              </div>
             </button>
 
             <button
               type="button"
               onclick={() => appStore.removeProject(proj.id)}
               title="удалить проект"
+              aria-label="удалить проект"
               class="opacity-0 group-hover:opacity-100 h-7 w-7 rounded-full flex items-center justify-center text-[#9AA0A6] hover:text-[#F28B82] hover:bg-[#F28B82]/15 calm-transition cursor-pointer shrink-0"
             >
-              ×
+              <svg class="h-3.5 w-3.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+                <path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6" stroke-linecap="round" />
+              </svg>
             </button>
           </div>
         {/each}

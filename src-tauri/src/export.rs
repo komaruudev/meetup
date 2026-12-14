@@ -1,11 +1,16 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::diarization::DialogueSegment;
 use crate::error::AppResult;
-use crate::storage::ProjectDetail;
+use crate::storage::{ProjectDetail, SpeakerMeta, TranscriptPass};
+use crate::vocabulary::VocabEntry;
+
+/// Time window width (30 seconds) for aligning multi-pass hypotheses cleanly for LLM cross-referencing.
+const MULTIPASS_WINDOW_MS: i64 = 30_000;
 
 /// Supported transcript export formats.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -16,6 +21,14 @@ pub enum ExportFormat {
     Txt,
     Md,
     Json,
+}
+
+/// Supported AI summary export formats.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SummaryExportFormat {
+    Md,
+    Txt,
 }
 
 /// Export a meetup project's transcript preserving natural capitalization and custom speaker names.
@@ -39,6 +52,281 @@ pub fn export_project(detail: &ProjectDetail, format: ExportFormat) -> AppResult
         )),
         ExportFormat::Json => Ok(serde_json::to_string_pretty(detail)?),
     }
+}
+
+/// Sanitize a meetup title into a safe cross-platform file stem for `<meetup_name>.multipass.md`.
+#[must_use]
+pub fn sanitize_file_stem(title: &str) -> String {
+    let mut cleaned = String::with_capacity(title.len());
+    for ch in title.trim().chars() {
+        if matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || ch.is_control() {
+            cleaned.push('_');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+    let trimmed = cleaned.trim_matches(['.', ' ', '_']);
+    if trimmed.is_empty() {
+        "meetup".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Deterministic project-storage path `<bundles_dir>/<project_id>/<meetup_name>.multipass.md`.
+#[must_use]
+pub fn multipass_bundle_path(bundles_dir: &Path, project_id: &str, title: &str) -> PathBuf {
+    let safe_name = sanitize_file_stem(title);
+    bundles_dir
+        .join(project_id)
+        .join(format!("{safe_name}.multipass.md"))
+}
+
+/// Render and persist the unified `<meetup_name>.multipass.md` bundle in project storage.
+///
+/// # Errors
+/// Returns an I/O error if the bundle directory or file cannot be written.
+pub fn write_multipass_bundle(
+    bundles_dir: &Path,
+    detail: &ProjectDetail,
+    passes: &[TranscriptPass],
+    vocab: &[VocabEntry],
+) -> AppResult<PathBuf> {
+    let target = multipass_bundle_path(bundles_dir, &detail.summary.id, &detail.summary.title);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let content = render_multipass_bundle(detail, passes, vocab);
+    std::fs::write(&target, content)?;
+    Ok(target)
+}
+
+/// Build the unified single-file multi-pass bundle (`<meetup_name>.multipass.md`) combining:
+/// 1. Active Custom Vocabulary canonical terms & spoken aliases.
+/// 2. Pass metadata summary (`прогон 1`, `прогон 2`, ...).
+/// 3. Speaker-attributed, timestamped transcripts from Pass 1 and all additional passes,
+///    aligned cleanly by 30-second time windows so an LLM can cross-reference noisy words.
+#[must_use]
+pub fn render_multipass_bundle(
+    detail: &ProjectDetail,
+    passes: &[TranscriptPass],
+    vocab: &[VocabEntry],
+) -> String {
+    let total_passes = 1 + passes.len();
+    let mut out =
+        String::with_capacity(detail.segments.len() * 110 * total_passes + vocab.len() * 48 + 512);
+
+    let _ = writeln!(
+        out,
+        "# {} — мультипроходная расшифровка\n",
+        detail.summary.title
+    );
+    let _ = writeln!(
+        out,
+        "- длительность: `{}`",
+        format_short_time(detail.summary.duration_ms)
+    );
+    let _ = writeln!(out, "- всего прогонов: {total_passes}");
+    if let Some(ref model) = detail.summary.model_name {
+        let _ = writeln!(out, "- модель распознавания: `{model}`");
+    }
+    out.push('\n');
+
+    out.push_str("## Словарь терминов (Custom Vocabulary)\n\n");
+    if vocab.is_empty() {
+        out.push_str("- активный словарь не подключён\n\n");
+    } else {
+        for entry in vocab {
+            let canonical = entry.canonical.trim();
+            if canonical.is_empty() {
+                continue;
+            }
+            if entry.aliases.is_empty() {
+                let _ = writeln!(out, "- **{canonical}**");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "- **{canonical}** — варианты: {}",
+                    entry.aliases.join(", ")
+                );
+            }
+        }
+        out.push('\n');
+    }
+
+    out.push_str("## Прогоны распознавания\n\n");
+    let primary_device = detail
+        .summary
+        .device_label
+        .as_deref()
+        .unwrap_or("локальное устройство");
+    let _ = writeln!(
+        out,
+        "- **прогон 1 (основной)** — {primary_device} (сегментов: {})",
+        detail.segments.len()
+    );
+    for pass in passes {
+        let _ = writeln!(
+            out,
+            "- **прогон {}** — {} (`{}`; сегментов: {})",
+            pass.pass_number,
+            pass.label,
+            pass.params_summary,
+            pass.segments.len()
+        );
+    }
+    out.push('\n');
+
+    out.push_str("## Выровненные по времени расшифровки\n\n");
+    out.push_str(&render_aligned_multipass_sections(
+        &detail.segments,
+        passes,
+        &detail.speakers,
+    ));
+
+    out
+}
+
+/// Align Pass 1 (primary) and additional passes (`прогон 2`, `прогон 3`, ...) by 30-second
+/// time windows so an LLM or human can directly compare hypotheses around noisy words.
+#[must_use]
+pub fn render_aligned_multipass_sections(
+    primary: &[DialogueSegment],
+    passes: &[TranscriptPass],
+    speakers: &[SpeakerMeta],
+) -> String {
+    let mut speaker_names = HashMap::with_capacity(speakers.len());
+    for spk in speakers {
+        speaker_names.insert(spk.speaker_id, spk.display_name.as_str());
+    }
+
+    let mut max_end_ms = primary.iter().map(|s| s.end_ms).max().unwrap_or(0);
+    for pass in passes {
+        if let Some(end) = pass.segments.iter().map(|s| s.end_ms).max() {
+            max_end_ms = max_end_ms.max(end);
+        }
+    }
+
+    if max_end_ms <= 0 && primary.is_empty() && passes.iter().all(|p| p.segments.is_empty()) {
+        return "_сегменты расшифровки отсутствуют_\n".to_string();
+    }
+
+    let num_windows = usize::try_from((max_end_ms / MULTIPASS_WINDOW_MS) + 1)
+        .unwrap_or(1)
+        .max(1);
+
+    let mut primary_buckets: Vec<Vec<&DialogueSegment>> = vec![Vec::new(); num_windows];
+    for seg in primary {
+        let idx = window_index_for(seg, num_windows);
+        primary_buckets[idx].push(seg);
+    }
+
+    let mut extra_buckets: Vec<Vec<Vec<&DialogueSegment>>> =
+        vec![vec![Vec::new(); num_windows]; passes.len()];
+    for (p_idx, pass) in passes.iter().enumerate() {
+        for seg in &pass.segments {
+            let idx = window_index_for(seg, num_windows);
+            extra_buckets[p_idx][idx].push(seg);
+        }
+    }
+
+    let mut out = String::with_capacity(primary.len() * 120 * (1 + passes.len()) + 256);
+    for w_idx in 0..num_windows {
+        let has_primary = !primary_buckets[w_idx].is_empty();
+        let has_extra = extra_buckets.iter().any(|b| !b[w_idx].is_empty());
+        if !has_primary && !has_extra {
+            continue;
+        }
+
+        let w_start = i64::try_from(w_idx).unwrap_or(0) * MULTIPASS_WINDOW_MS;
+        let w_end = w_start + MULTIPASS_WINDOW_MS;
+        let _ = writeln!(
+            out,
+            "### окно `{} – {}`\n",
+            format_short_time(w_start),
+            format_short_time(w_end)
+        );
+
+        out.push_str("**прогон 1 (основной)**\n");
+        if primary_buckets[w_idx].is_empty() {
+            out.push_str("- _тишина / не распознано_\n");
+        } else {
+            for seg in &primary_buckets[w_idx] {
+                let label = speaker_label(seg.speaker_id, &speaker_names);
+                let _ = writeln!(
+                    out,
+                    "- `{}` **{}**: {}",
+                    format_short_time(seg.start_ms),
+                    label,
+                    seg.text
+                );
+            }
+        }
+        out.push('\n');
+
+        for (p_idx, pass) in passes.iter().enumerate() {
+            let _ = writeln!(out, "**прогон {} ({})**", pass.pass_number, pass.label);
+            if extra_buckets[p_idx][w_idx].is_empty() {
+                out.push_str("- _тишина / не распознано_\n");
+            } else {
+                for seg in &extra_buckets[p_idx][w_idx] {
+                    let label = speaker_label(seg.speaker_id, &speaker_names);
+                    let _ = writeln!(
+                        out,
+                        "- `{}` **{}**: {}",
+                        format_short_time(seg.start_ms),
+                        label,
+                        seg.text
+                    );
+                }
+            }
+            out.push('\n');
+        }
+    }
+
+    out
+}
+
+fn window_index_for(seg: &DialogueSegment, num_windows: usize) -> usize {
+    let mid_ms = (seg.start_ms.max(0) + seg.end_ms.max(seg.start_ms)) / 2;
+    let raw = usize::try_from(mid_ms / MULTIPASS_WINDOW_MS).unwrap_or(0);
+    raw.min(num_windows.saturating_sub(1))
+}
+
+/// Format an AI-generated summary for disk export (`.md` or `.txt`).
+#[must_use]
+pub fn export_summary_text(title: &str, content_md: &str, format: SummaryExportFormat) -> String {
+    match format {
+        SummaryExportFormat::Md => {
+            let trimmed = content_md.trim();
+            if trimmed.starts_with('#') && !trimmed.starts_with("##") {
+                format!("{trimmed}\n")
+            } else {
+                format!("# {title} — резюме встречи\n\n{trimmed}\n")
+            }
+        }
+        SummaryExportFormat::Txt => {
+            let mut out = String::with_capacity(content_md.len() + title.len() + 32);
+            let _ = writeln!(out, "{title} — резюме встречи\n");
+            for raw_line in content_md.lines() {
+                let line = raw_line.trim_end();
+                if let Some(heading) = line.strip_prefix("### ") {
+                    let _ = writeln!(out, "{}:", strip_inline_md(heading));
+                } else if let Some(heading) = line.strip_prefix("## ") {
+                    let _ = writeln!(out, "\n{}", strip_inline_md(heading).to_uppercase());
+                } else if let Some(heading) = line.strip_prefix("# ") {
+                    let _ = writeln!(out, "{}", strip_inline_md(heading));
+                } else {
+                    let _ = writeln!(out, "{}", strip_inline_md(line));
+                }
+            }
+            out
+        }
+    }
+}
+
+fn strip_inline_md(line: &str) -> String {
+    line.replace("**", "").replace('`', "")
 }
 
 fn speaker_label<'a>(speaker_id: i32, map: &'a HashMap<i32, &'a str>) -> std::borrow::Cow<'a, str> {
@@ -162,6 +450,8 @@ mod tests {
                 device_label: None,
                 segment_count: 1,
                 speaker_count: 1,
+                extra_pass_count: 0,
+                has_ai_summary: false,
                 created_at: 0,
                 updated_at: 0,
             },
@@ -178,6 +468,8 @@ mod tests {
                 text: "Привет, используем Rust и Kubernetes.".to_string(),
                 words: vec![],
             }],
+            passes: vec![],
+            ai_summary: None,
         }
     }
 
@@ -199,6 +491,55 @@ mod tests {
 
         let json = export_project(&detail, ExportFormat::Json)?;
         assert!(json.contains("Kubernetes"));
+        Ok(())
+    }
+
+    #[test]
+    fn multipass_bundle_combines_vocab_and_window_aligned_passes(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let detail = sample_detail();
+        let passes = vec![TranscriptPass {
+            id: "p2".to_string(),
+            project_id: "p1".to_string(),
+            pass_number: 2,
+            label: "beam + усиленный словарь".to_string(),
+            params_summary: "BeamSearch, vocab=0.90".to_string(),
+            segments: vec![DialogueSegment {
+                id: "s2".to_string(),
+                speaker_id: 1,
+                start_ms: 1_300,
+                end_ms: 4_900,
+                text: "Привет, используем Rust и Kubernetes в продакшене.".to_string(),
+                words: vec![],
+            }],
+            created_at: 0,
+        }];
+        let vocab = vec![VocabEntry {
+            canonical: "Kubernetes".to_string(),
+            aliases: vec!["кубернетес".to_string(), "кубер".to_string()],
+        }];
+
+        let dir = tempfile::tempdir()?;
+        let path = write_multipass_bundle(dir.path(), &detail, &passes, &vocab)?;
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("Rust Meetup.multipass.md")
+        );
+        let content = std::fs::read_to_string(&path)?;
+        assert!(content.contains("## Словарь терминов"));
+        assert!(content.contains("**Kubernetes** — варианты: кубернетес, кубер"));
+        assert!(content.contains("окно `00:00 – 00:30`"));
+        assert!(content.contains("**прогон 1 (основной)**"));
+        assert!(content.contains("**прогон 2 (beam + усиленный словарь)**"));
+        assert!(content.contains("**Егор**: Привет, используем Rust и Kubernetes в продакшене."));
+
+        let txt = export_summary_text(
+            "Rust Meetup",
+            "## краткое резюме\nОбсудили **Rust** и `Kubernetes`.",
+            SummaryExportFormat::Txt,
+        );
+        assert!(txt.contains("КРАТКОЕ РЕЗЮМЕ"));
+        assert!(txt.contains("Обсудили Rust и Kubernetes."));
         Ok(())
     }
 }

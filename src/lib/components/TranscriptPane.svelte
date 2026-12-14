@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { formatTimestamp, speakerTheme } from "../format";
+  import { formatTimestamp, pluralizePasses, speakerTheme } from "../format";
   import { appStore } from "../state.svelte";
   import ExportMenu from "./ExportMenu.svelte";
+  import SummaryPane from "./SummaryPane.svelte";
 
-  const ESTIMATED_ROW_HEIGHT = 112;
+  const ESTIMATED_ROW_HEIGHT = 114;
   const OVERSCAN = 8;
 
   let scrollEl = $state<HTMLDivElement | null>(null);
@@ -15,13 +16,18 @@
   let speakerDraft = $state("");
 
   let segments = $derived(appStore.activeProject?.segments ?? []);
+  let hasSegments = $derived(segments.length > 0);
+  let hasExtraPasses = $derived((appStore.activeProject?.passes.length ?? 0) > 0);
+  let canRunPasses = $derived(hasSegments && !appStore.pipeline.active);
 
   let filteredSegments = $derived.by(() => {
     const q = appStore.searchQuery.trim().toLowerCase();
     if (!q) return segments;
     return segments.filter((seg) => {
       if (seg.text.toLowerCase().includes(q)) return true;
-      const spkName = (appStore.speakerNameMap.get(seg.speakerId) ?? `спикер ${seg.speakerId}`).toLowerCase();
+      const spkName = (
+        appStore.speakerNameMap.get(seg.speakerId) ?? `спикер ${seg.speakerId}`
+      ).toLowerCase();
       return spkName.includes(q);
     });
   });
@@ -59,13 +65,21 @@
   let visibleSegments = $derived(filteredSegments.slice(startIndex, endIndex));
   let topSpacerPx = $derived(useVirtualization ? startIndex * ESTIMATED_ROW_HEIGHT : 0);
   let bottomSpacerPx = $derived(
-    useVirtualization ? Math.max(0, (filteredSegments.length - endIndex) * ESTIMATED_ROW_HEIGHT) : 0,
+    useVirtualization
+      ? Math.max(0, (filteredSegments.length - endIndex) * ESTIMATED_ROW_HEIGHT)
+      : 0,
   );
 
   // Gentle auto-scroll to active segment during playback
   let lastAutoScrolledIdx = -1;
   $effect(() => {
-    if (!appStore.autoScroll || !appStore.isPlaying || activeIndex < 0 || !scrollEl) {
+    if (
+      appStore.rightPaneView !== "transcript" ||
+      !appStore.autoScroll ||
+      !appStore.isPlaying ||
+      activeIndex < 0 ||
+      !scrollEl
+    ) {
       return;
     }
     if (activeIndex === lastAutoScrolledIdx) return;
@@ -110,168 +124,356 @@
   }
 </script>
 
-<section class="glass-panel rounded-3xl flex flex-col min-h-0 min-w-0 overflow-hidden">
-  <!-- Top toolbar: search, autoscroll toggle, export menu -->
-  <div class="flex items-center gap-2.5 px-4 py-3 border-b border-white/[0.07] shrink-0">
-    <div class="relative flex-1 min-w-0">
-      <svg
-        class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[#9AA0A6]"
-        viewBox="0 0 16 16"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="1.6"
+<section class="glass-panel rounded-[24px] flex flex-col min-h-0 min-w-0 overflow-hidden">
+  <!-- Top Studio Header: View Switcher (`расшифровка` | `саммари ии`), pass badge, contextual tools -->
+  <div class="flex flex-wrap items-center justify-between gap-2.5 px-4 py-3 border-b border-white/[0.07] shrink-0">
+    <div class="flex items-center gap-2.5 shrink-0">
+      <!-- Segmented Frosted View Switcher -->
+      <div
+        role="tablist"
+        aria-label="режим панели"
+        class="glass-segment rounded-full p-1 flex items-center gap-0.5"
       >
-        <circle cx="7" cy="7" r="4.5" />
-        <path d="M10.5 10.5L13.5 13.5" stroke-linecap="round" />
-      </svg>
-      <input
-        type="text"
-        bind:value={appStore.searchQuery}
-        placeholder="поиск по расшифровке"
-        class="w-full rounded-full bg-white/[0.06] border border-white/10 pl-8 pr-8 py-1.5 text-[13px] text-[#E8EAED] placeholder:text-[#9AA0A6]/75 focus:border-[#A8C7FA]/50 outline-none calm-transition"
-      />
-      {#if appStore.searchQuery}
         <button
           type="button"
-          onclick={() => (appStore.searchQuery = "")}
-          aria-label="очистить поиск"
-          class="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#9AA0A6] hover:text-[#E8EAED] text-xs cursor-pointer"
+          role="tab"
+          aria-selected={appStore.rightPaneView === "transcript"}
+          onclick={() => (appStore.rightPaneView = "transcript")}
+          class={`rounded-full px-3.5 py-1 text-[12.5px] calm-transition cursor-pointer ${
+            appStore.rightPaneView === "transcript"
+              ? "bg-[#A8C7FA]/18 text-[#A8C7FA] font-medium shadow-[inset_0_1px_0_rgba(255,255,255,0.14)]"
+              : "text-[#9AA0A6] hover:text-[#E8EAED]"
+          }`}
         >
-          ×
+          расшифровка
         </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={appStore.rightPaneView === "summary"}
+          onclick={() => (appStore.rightPaneView = "summary")}
+          class={`rounded-full px-3.5 py-1 text-[12.5px] calm-transition cursor-pointer flex items-center gap-1.5 ${
+            appStore.rightPaneView === "summary"
+              ? "bg-[#A8C7FA]/18 text-[#A8C7FA] font-medium shadow-[inset_0_1px_0_rgba(255,255,255,0.14)]"
+              : "text-[#9AA0A6] hover:text-[#E8EAED]"
+          }`}
+        >
+          <span>саммари ии</span>
+          {#if appStore.summaryStreaming}
+            <span class="calm-pulse h-1.5 w-1.5 rounded-full bg-[#A8C7FA]"></span>
+          {:else if appStore.activeProject?.aiSummary}
+            <span class="h-1.5 w-1.5 rounded-full bg-[#81C995]"></span>
+          {/if}
+        </button>
+      </div>
+
+      <!-- Completed STT passes badge -->
+      {#if appStore.completedPassCount > 0}
+        <span
+          class={`font-mono-tabular text-[11px] rounded-full px-2.5 py-1 border whitespace-nowrap ${
+            appStore.completedPassCount > 1
+              ? "bg-[#A8C7FA]/12 border-[#A8C7FA]/28 text-[#A8C7FA]"
+              : "bg-white/[0.05] border-white/[0.09] text-[#9AA0A6]"
+          }`}
+          title="число выполненных прогонов распознавания"
+        >
+          прогонов: {appStore.completedPassCount}
+        </span>
       {/if}
     </div>
 
-    <button
-      type="button"
-      onclick={() => (appStore.autoScroll = !appStore.autoScroll)}
-      class={`rounded-full px-3 py-1.5 text-[12px] border calm-transition cursor-pointer whitespace-nowrap ${
-        appStore.autoScroll
-          ? "bg-[#A8C7FA]/15 border-[#A8C7FA]/35 text-[#A8C7FA]"
-          : "bg-white/[0.05] border-white/10 text-[#9AA0A6]"
-      }`}
-    >
-      автоскролл
-    </button>
+    <!-- Contextual right controls -->
+    {#if appStore.rightPaneView === "transcript"}
+      <div class="flex items-center gap-2 flex-1 justify-end min-w-[220px]">
+        <div class="relative flex-1 max-w-[260px] min-w-[130px]">
+          <svg
+            class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[#9AA0A6]"
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.5"
+          >
+            <circle cx="7" cy="7" r="4.5" />
+            <path d="M10.5 10.5L13.5 13.5" stroke-linecap="round" />
+          </svg>
+          <input
+            type="text"
+            bind:value={appStore.searchQuery}
+            placeholder="поиск по расшифровке"
+            class="glass-input w-full rounded-full pl-8 pr-7 py-1.5 text-[12.5px] placeholder:text-[#9AA0A6]/70"
+          />
+          {#if appStore.searchQuery}
+            <button
+              type="button"
+              onclick={() => (appStore.searchQuery = "")}
+              aria-label="очистить поиск"
+              class="absolute right-2 top-1/2 -translate-y-1/2 h-5 w-5 rounded-full flex items-center justify-center text-[#9AA0A6] hover:text-[#E8EAED] cursor-pointer"
+            >
+              <svg class="h-3 w-3" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
+                <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke-linecap="round" />
+              </svg>
+            </button>
+          {/if}
+        </div>
 
-    <ExportMenu />
-  </div>
+        <button
+          type="button"
+          onclick={() => (appStore.autoScroll = !appStore.autoScroll)}
+          class={`rounded-full px-3 py-1.5 text-[12px] border calm-transition cursor-pointer whitespace-nowrap ${
+            appStore.autoScroll
+              ? "bg-[#A8C7FA]/14 border-[#A8C7FA]/32 text-[#A8C7FA]"
+              : "bg-white/[0.04] border-white/[0.09] text-[#9AA0A6] hover:text-[#E8EAED]"
+          }`}
+        >
+          автоскролл
+        </button>
 
-  <!-- Inline speaker rename floating bar when renaming a speaker -->
-  {#if renamingSpeakerId !== null}
-    <div class="px-4 py-2.5 bg-white/[0.05] border-b border-white/[0.08] flex items-center gap-2.5 shrink-0">
-      <span class="text-[12px] text-[#9AA0A6] shrink-0">
-        имя для спикера {renamingSpeakerId}
-      </span>
-      <input
-        type="text"
-        bind:value={speakerDraft}
-        placeholder="например, Алексей"
-        onkeydown={(e) => {
-          if (e.key === "Enter") void saveSpeakerRename();
-          if (e.key === "Escape") renamingSpeakerId = null;
-        }}
-        class="flex-1 rounded-full bg-white/[0.08] border border-[#A8C7FA]/45 px-3 py-1 text-[13px] text-[#E8EAED] outline-none"
-      />
-      <button
-        type="button"
-        onclick={saveSpeakerRename}
-        class="rounded-full bg-[#A8C7FA] text-[#0B0E14] px-3.5 py-1 text-[12px] font-medium cursor-pointer"
-      >
-        сохранить
-      </button>
-      <button
-        type="button"
-        onclick={() => (renamingSpeakerId = null)}
-        class="text-[12px] text-[#9AA0A6] hover:text-[#E8EAED] px-2 cursor-pointer"
-      >
-        отмена
-      </button>
-    </div>
-  {/if}
-
-  <!-- Virtualized dialogue stream -->
-  <div
-    bind:this={scrollEl}
-    onscroll={handleScroll}
-    class="flex-1 overflow-y-auto px-4 py-4"
-  >
-    {#if filteredSegments.length === 0}
-      <div class="h-full flex flex-col items-center justify-center text-center py-12 px-6">
-        {#if appStore.pipeline.active}
-          <p class="text-[14px] text-[#E8EAED]">подготавливаем первые реплики</p>
-          <p class="text-[12px] text-[#9AA0A6] mt-1 max-w-[38ch]">
-            сегменты появятся здесь по мере обработки — можно уже смотреть видео слева
-          </p>
-        {:else if appStore.searchQuery}
-          <p class="text-[14px] text-[#E8EAED]">совпадений не найдено</p>
-          <p class="text-[12px] text-[#9AA0A6] mt-1">
-            попробуйте изменить запрос или сбросить фильтр
-          </p>
-        {:else}
-          <p class="text-[14px] text-[#9AA0A6]">расшифровка пока пуста</p>
-        {/if}
+        <ExportMenu />
       </div>
     {:else}
-      <div style="padding-top: {topSpacerPx}px; padding-bottom: {bottomSpacerPx}px;" class="flex flex-col gap-2.5">
-        {#each visibleSegments as seg, offset (seg.id)}
-          {@const globalIdx = startIndex + offset}
-          {@const isActive = globalIdx === activeIndex}
-          {@const theme = speakerTheme(seg.speakerId)}
-          <article
-            data-seg-idx={globalIdx}
-            class={`rounded-2xl px-4 py-3 border calm-transition ${
-              isActive
-                ? "bg-[#A8C7FA]/[0.09] border-[#A8C7FA]/30"
-                : "bg-white/[0.03] border-white/[0.06]"
-            }`}
-          >
-            <!-- Speaker pill + clickable timestamp -->
-            <div class="flex items-center justify-between gap-2 mb-1.5">
-              <button
-                type="button"
-                onclick={() => openRename(seg.speakerId)}
-                title="нажмите, чтобы переименовать спикера"
-                class="rounded-full px-2.5 py-0.5 text-[12px] font-medium flex items-center gap-1.5 hover:brightness-110 calm-transition cursor-pointer"
-                style="background: {theme.bg}; border: 1px solid {theme.border}; color: {theme.text};"
-              >
-                <span class="h-1.5 w-1.5 rounded-full" style="background: {theme.dot};"></span>
-                <span>{speakerLabel(seg.speakerId)}</span>
-              </button>
-
-              <button
-                type="button"
-                onclick={() => appStore.requestSeek(seg.startMs)}
-                title="перейти к моменту в видео"
-                class="font-mono-tabular text-[11px] text-[#9AA0A6] hover:text-[#A8C7FA] px-2 py-0.5 rounded-full hover:bg-white/[0.06] calm-transition cursor-pointer"
-              >
-                {formatTimestamp(seg.startMs)}
-              </button>
-            </div>
-
-            <!-- Natural-cased transcript text with clickable word-level timestamps -->
-            <p class="transcript-selectable text-[15px] leading-relaxed text-[#E8EAED] max-w-[68ch]">
-              {#if seg.words.length > 0}
-                {#each seg.words as word, wIdx (wIdx)}
-                  {@const wordActive =
-                    isActive &&
-                    appStore.currentTimeMs >= word.startMs &&
-                    appStore.currentTimeMs <= word.endMs + 120}
-                  <button
-                    type="button"
-                    onclick={() => appStore.requestSeek(word.startMs)}
-                    class={`inline text-left rounded px-0.5 -mx-0.5 hover:bg-white/10 calm-transition cursor-pointer ${
-                      wordActive ? "text-[#A8C7FA]" : ""
-                    } ${matchesSearch(word.text) ? "bg-[#FDD663]/20" : ""}`}
-                  >{word.text}</button>{#if wIdx < seg.words.length - 1}{" "}{/if}
-                {/each}
-              {:else}
-                {seg.text}
-              {/if}
-            </p>
-          </article>
-        {/each}
+      <div class="flex items-center gap-2">
+        <button
+          type="button"
+          onclick={() => appStore.openSettings("ai")}
+          class="glass-chip rounded-full px-3 py-1.5 text-[12px] text-[#E8EAED]/90 cursor-pointer flex items-center gap-1.5"
+        >
+          <svg class="h-3.5 w-3.5 text-[#9AA0A6]" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+            <circle cx="8" cy="8" r="2.2" />
+            <path d="M8 2.2v1.3M8 12.5v1.3M2.2 8h1.3M12.5 8h1.3" stroke-linecap="round" />
+          </svg>
+          <span>настройки ии</span>
+        </button>
       </div>
     {/if}
   </div>
+
+  {#if appStore.rightPaneView === "summary"}
+    <SummaryPane />
+  {:else}
+    <!-- Post-Transcription Action Bar: Additional Passes + Quick AI Summary Trigger -->
+    {#if hasSegments}
+      <div class="px-4 py-2.5 border-b border-white/[0.07] bg-white/[0.018] flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+        <div class="flex flex-wrap items-center gap-2.5">
+          <label class="inline-flex items-center gap-2 cursor-pointer">
+            <button
+              type="button"
+              role="switch"
+              aria-checked={appStore.extraPassesEnabled}
+              aria-label="дополнительные прогоны для точности"
+              onclick={() => (appStore.extraPassesEnabled = !appStore.extraPassesEnabled)}
+              class="pixel-switch"
+            >
+              <span class="pixel-switch-thumb"></span>
+            </button>
+            <span class="text-[12px] text-[#E8EAED]/90">дополнительные прогоны для точности</span>
+          </label>
+
+          {#if appStore.extraPassesEnabled || hasExtraPasses}
+            <div class="glass-segment rounded-full inline-flex items-center p-0.5">
+              <button
+                type="button"
+                disabled={!canRunPasses || appStore.extraPassCount <= 1}
+                onclick={() => appStore.setExtraPassCount(appStore.extraPassCount - 1)}
+                aria-label="уменьшить число прогонов"
+                class="h-6 w-6 rounded-full flex items-center justify-center text-[#9AA0A6] hover:text-[#E8EAED] hover:bg-white/[0.08] disabled:opacity-30 calm-transition cursor-pointer"
+              >
+                <svg class="h-3 w-3" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
+                  <path d="M4 8h8" stroke-linecap="round" />
+                </svg>
+              </button>
+              <span class="font-mono-tabular text-[11.5px] text-[#E8EAED] px-2 whitespace-nowrap">
+                +{pluralizePasses(appStore.extraPassCount)}
+              </span>
+              <button
+                type="button"
+                disabled={!canRunPasses || appStore.extraPassCount >= 5}
+                onclick={() => appStore.setExtraPassCount(appStore.extraPassCount + 1)}
+                aria-label="увеличить число прогонов"
+                class="h-6 w-6 rounded-full flex items-center justify-center text-[#9AA0A6] hover:text-[#E8EAED] hover:bg-white/[0.08] disabled:opacity-30 calm-transition cursor-pointer"
+              >
+                <svg class="h-3 w-3" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
+                  <path d="M8 4v8M4 8h8" stroke-linecap="round" />
+                </svg>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              disabled={!canRunPasses}
+              onclick={() => appStore.startAdditionalPasses()}
+              class="glass-btn-tonal rounded-full px-3 py-1 text-[12px] font-medium disabled:opacity-40 cursor-pointer"
+            >
+              запустить доп. прогоны
+            </button>
+
+            {#if hasExtraPasses}
+              <button
+                type="button"
+                onclick={() => appStore.exportMultipassFile()}
+                title="сохранить объединённый файл всех прогонов (.multipass.md)"
+                class="glass-chip rounded-full px-3 py-1 text-[12px] text-[#E8EAED]/90 cursor-pointer flex items-center gap-1.5"
+              >
+                <svg class="h-3.5 w-3.5 text-[#81C995]" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+                  <path d="M8 2.5v7.5m0 0l-2.6-2.6M8 10l2.6-2.6" stroke-linecap="round" stroke-linejoin="round" />
+                  <path d="M3 12v1a1 1 0 001 1h8a1 1 0 001-1v-1" stroke-linecap="round" />
+                </svg>
+                <span>сохранить общий файл прогонов</span>
+              </button>
+            {/if}
+          {/if}
+        </div>
+
+        <div class="flex items-center gap-2 ml-auto">
+          {#if appStore.summaryStreaming}
+            <button
+              type="button"
+              onclick={() => (appStore.rightPaneView = "summary")}
+              class="glass-btn-tonal rounded-full px-3.5 py-1 text-[12px] cursor-pointer flex items-center gap-1.5"
+            >
+              <span class="calm-pulse h-1.5 w-1.5 rounded-full bg-[#A8C7FA]"></span>
+              <span>открыть саммари</span>
+            </button>
+          {:else}
+            <button
+              type="button"
+              onclick={() => {
+                appStore.rightPaneView = "summary";
+                if (appStore.isAiConfigured && !appStore.activeProject?.aiSummary) {
+                  void appStore.startSummarization();
+                }
+              }}
+              class="glass-btn-primary rounded-full px-3.5 py-1 text-[12px] font-medium cursor-pointer flex items-center gap-1.5"
+            >
+              <svg class="h-3.5 w-3.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
+                <path d="M8 2.2l1.3 3.9 3.9 1.3-3.9 1.3L8 12.6l-1.3-3.9-3.9-1.3 3.9-1.3L8 2.2z" stroke-linejoin="round" />
+              </svg>
+              <span>{appStore.activeProject?.aiSummary ? "открыть саммари" : "сделать саммари"}</span>
+            </button>
+          {/if}
+        </div>
+      </div>
+    {/if}
+
+    <!-- Inline speaker rename floating bar when renaming a speaker -->
+    {#if renamingSpeakerId !== null}
+      <div class="px-5 py-2.5 bg-white/[0.045] border-b border-white/[0.08] flex items-center gap-2.5 shrink-0">
+        <span class="text-[12px] text-[#9AA0A6] shrink-0">
+          имя для спикера {renamingSpeakerId}
+        </span>
+        <input
+          type="text"
+          bind:value={speakerDraft}
+          placeholder="например, Алексей"
+          onkeydown={(e) => {
+            if (e.key === "Enter") void saveSpeakerRename();
+            if (e.key === "Escape") renamingSpeakerId = null;
+          }}
+          class="glass-input flex-1 rounded-full px-3.5 py-1 text-[13px]"
+        />
+        <button
+          type="button"
+          onclick={saveSpeakerRename}
+          class="glass-btn-primary rounded-full px-3.5 py-1 text-[12px] font-medium cursor-pointer"
+        >
+          сохранить
+        </button>
+        <button
+          type="button"
+          onclick={() => (renamingSpeakerId = null)}
+          class="text-[12px] text-[#9AA0A6] hover:text-[#E8EAED] px-2 cursor-pointer"
+        >
+          отмена
+        </button>
+      </div>
+    {/if}
+
+    <!-- Virtualized dialogue stream with generous bottom padding so StatusPill never overlaps the last row -->
+    <div
+      bind:this={scrollEl}
+      onscroll={handleScroll}
+      class="flex-1 overflow-y-auto px-5 pt-4 pb-28"
+    >
+      {#if filteredSegments.length === 0}
+        <div class="h-full min-h-[260px] flex flex-col items-center justify-center text-center py-12 px-6">
+          {#if appStore.pipeline.active}
+            <p class="font-display text-[15px] text-[#E8EAED]">подготавливаем первые реплики</p>
+            <p class="text-[13px] text-[#9AA0A6] mt-1.5 max-w-[40ch] leading-relaxed">
+              сегменты появятся здесь по мере обработки — можно уже смотреть видео слева
+            </p>
+          {:else if appStore.searchQuery}
+            <p class="font-display text-[15px] text-[#E8EAED]">совпадений не найдено</p>
+            <p class="text-[13px] text-[#9AA0A6] mt-1">
+              попробуйте изменить запрос или сбросить фильтр
+            </p>
+          {:else}
+            <p class="text-[14px] text-[#9AA0A6]">расшифровка пока пуста</p>
+          {/if}
+        </div>
+      {:else}
+        <div
+          style="padding-top: {topSpacerPx}px; padding-bottom: {bottomSpacerPx}px;"
+          class="flex flex-col gap-2"
+        >
+          {#each visibleSegments as seg, offset (seg.id)}
+            {@const globalIdx = startIndex + offset}
+            {@const isActive = globalIdx === activeIndex}
+            {@const theme = speakerTheme(seg.speakerId)}
+            <article
+              data-seg-idx={globalIdx}
+              class={`relative rounded-[18px] px-4 py-3.5 border calm-transition ${
+                isActive
+                  ? "bg-[#A8C7FA]/[0.085] border-[#A8C7FA]/30 shadow-[inset_0_1px_0_rgba(255,255,255,0.1)]"
+                  : "bg-white/[0.025] border-white/[0.06] hover:bg-white/[0.04]"
+              }`}
+            >
+              <!-- Speaker pill + clickable timestamp -->
+              <div class="flex items-center justify-between gap-2 mb-2">
+                <button
+                  type="button"
+                  onclick={() => openRename(seg.speakerId)}
+                  title="нажмите, чтобы переименовать спикера"
+                  class="rounded-full px-2.5 py-0.5 text-[12px] font-medium flex items-center gap-1.5 hover:brightness-110 calm-transition cursor-pointer"
+                  style="background: {theme.bg}; border: 1px solid {theme.border}; color: {theme.text};"
+                >
+                  <span class="h-1.5 w-1.5 rounded-full" style="background: {theme.dot};"></span>
+                  <span>{speakerLabel(seg.speakerId)}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onclick={() => appStore.requestSeek(seg.startMs)}
+                  title="перейти к моменту в видео"
+                  class="font-mono-tabular text-[11.5px] text-[#9AA0A6] hover:text-[#A8C7FA] px-2 py-0.5 rounded-full hover:bg-white/[0.06] calm-transition cursor-pointer"
+                >
+                  {formatTimestamp(seg.startMs)}
+                </button>
+              </div>
+
+              <!-- Natural-cased transcript text with clickable word-level timestamps -->
+              <p class="transcript-selectable text-[15.5px] leading-[1.7] text-[#E8EAED]/95 max-w-[68ch]">
+                {#if seg.words.length > 0}
+                  {#each seg.words as word, wIdx (wIdx)}
+                    {@const wordActive =
+                      isActive &&
+                      appStore.currentTimeMs >= word.startMs &&
+                      appStore.currentTimeMs <= word.endMs + 120}
+                    <button
+                      type="button"
+                      onclick={() => appStore.requestSeek(word.startMs)}
+                      class={`inline text-left rounded px-0.5 -mx-0.5 hover:bg-white/10 calm-transition cursor-pointer ${
+                        wordActive ? "text-[#A8C7FA]" : ""
+                      } ${matchesSearch(word.text) ? "bg-[#FDD663]/22" : ""}`}
+                    >{word.text}</button>{#if wIdx < seg.words.length - 1}{" "}{/if}
+                  {/each}
+                {:else}
+                  {seg.text}
+                {/if}
+              </p>
+            </article>
+          {/each}
+        </div>
+      {/if}
+    </div>
+  {/if}
 </section>

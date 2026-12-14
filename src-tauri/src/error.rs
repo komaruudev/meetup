@@ -28,6 +28,9 @@ pub enum MeetupError {
     #[error("некорректные данные: {0}")]
     InvalidInput(String),
 
+    #[error("ошибка AI: {0}")]
+    Ai(String),
+
     #[error("операция остановлена пользователем")]
     Cancelled,
 }
@@ -61,6 +64,7 @@ impl From<MeetupError> for CommandError {
             MeetupError::Engine(_) => "engine",
             MeetupError::Download(_) => "download",
             MeetupError::InvalidInput(_) => "invalid_input",
+            MeetupError::Ai(_) => "ai",
             MeetupError::Cancelled => "cancelled",
         };
         Self {

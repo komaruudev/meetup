@@ -12,9 +12,18 @@ use tauri::State;
 use tokio_util::sync::CancellationToken;
 use transcribe_cpp::CancelToken as NativeCancelToken;
 
-use crate::engine::{EngineHandle, TranscribeEvent, TranscribeJob};
-use crate::error::{CmdResult, CommandError, MeetupError};
-use crate::export::{export_project, ExportFormat};
+use crate::ai::{
+    self, AiModelInfo, AiSettings, ConnectionTestResult, ProjectSummaryRecord, SummaryEvent,
+};
+use crate::diarization::SpeakerInterval;
+use crate::engine::{
+    EngineHandle, MultiPassEvent, MultiPassJob, TranscribeEvent, TranscribeJob, MAX_EXTRA_PASSES,
+};
+use crate::error::{AppResult, CmdResult, CommandError, MeetupError};
+use crate::export::{
+    export_project, export_summary_text, render_multipass_bundle, write_multipass_bundle,
+    ExportFormat, SummaryExportFormat,
+};
 use crate::hardware::{self, HardwareSummary};
 use crate::media::{self, FfmpegStatus};
 use crate::models::downloader::{self, DownloadEvent};
@@ -34,19 +43,27 @@ struct ActiveTranscription {
 pub struct AppState {
     pub storage: Storage,
     pub engine: EngineHandle,
+    pub http_client: reqwest::Client,
     active_job: Mutex<Option<ActiveTranscription>>,
+    active_summary: Mutex<Option<CancellationToken>>,
     active_downloads: Mutex<HashMap<String, CancellationToken>>,
 }
 
 impl AppState {
-    #[must_use]
-    pub fn new(storage: Storage, engine: EngineHandle) -> Self {
-        Self {
+    /// Construct shared application state with a reusable HTTP client.
+    ///
+    /// # Errors
+    /// Returns an error if the HTTP client cannot be initialized.
+    pub fn try_new(storage: Storage, engine: EngineHandle) -> AppResult<Self> {
+        let http_client = ai::build_http_client()?;
+        Ok(Self {
             storage,
             engine,
+            http_client,
             active_job: Mutex::new(None),
+            active_summary: Mutex::new(None),
             active_downloads: Mutex::new(HashMap::new()),
-        }
+        })
     }
 
     fn set_active_job(&self, job: Option<ActiveTranscription>) {
@@ -65,6 +82,27 @@ impl AppState {
         if let Some(ref active) = *guard {
             active.async_cancel.cancel();
             active.native_cancel.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn set_active_summary(&self, token: Option<CancellationToken>) {
+        let mut guard = self
+            .active_summary
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = token;
+    }
+
+    fn cancel_active_summary(&self) -> bool {
+        let guard = self
+            .active_summary
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ref tok) = *guard {
+            tok.cancel();
             true
         } else {
             false
@@ -106,6 +144,7 @@ impl AppState {
 #[serde(rename_all = "camelCase")]
 pub struct BootstrapState {
     pub settings: AppSettings,
+    pub ai_settings: AiSettings,
     pub hardware: HardwareSummary,
     pub ffmpeg: FfmpegStatus,
     pub models: Vec<ScannedModel>,
@@ -121,11 +160,20 @@ pub struct StartTranscriptionResponse {
     pub project: ProjectSummary,
 }
 
+/// Generated unified `<meetup_name>.multipass.md` bundle info.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultipassBundleInfo {
+    pub bundle_path: String,
+    pub content: String,
+}
+
 #[tauri::command]
 pub async fn get_bootstrap_state(state: State<'_, AppState>) -> CmdResult<BootstrapState> {
     let storage = state.storage.clone();
     tokio::task::spawn_blocking(move || -> Result<BootstrapState, MeetupError> {
         let settings = storage.load_settings()?;
+        let ai_settings = storage.load_ai_settings()?;
         let hardware = hardware::discover_hardware();
         let ffmpeg = media::detect_ffmpeg(settings.ffmpeg_path.as_deref());
         let models = models::scan_models_dir(&settings.models_dir).unwrap_or_default();
@@ -135,6 +183,7 @@ pub async fn get_bootstrap_state(state: State<'_, AppState>) -> CmdResult<Bootst
 
         Ok(BootstrapState {
             settings,
+            ai_settings,
             hardware,
             ffmpeg,
             models,
@@ -597,6 +646,407 @@ pub async fn start_transcription(
 #[tauri::command]
 pub fn cancel_transcription(state: State<'_, AppState>) -> bool {
     state.cancel_active_job()
+}
+
+#[tauri::command]
+pub async fn get_ai_settings(state: State<'_, AppState>) -> CmdResult<AiSettings> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || storage.load_ai_settings())
+        .await
+        .map_err(|e| CommandError::new("runtime", e.to_string()))?
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn save_ai_settings(
+    state: State<'_, AppState>,
+    settings: AiSettings,
+) -> CmdResult<AiSettings> {
+    let storage = state.storage.clone();
+    let saved = settings.clone();
+    tokio::task::spawn_blocking(move || storage.save_ai_settings(&saved))
+        .await
+        .map_err(|e| CommandError::new("runtime", e.to_string()))?
+        .map_err(CommandError::from)?;
+    Ok(settings)
+}
+
+#[tauri::command]
+pub async fn fetch_ai_models(
+    state: State<'_, AppState>,
+    base_url: String,
+    api_key: String,
+) -> CmdResult<Vec<AiModelInfo>> {
+    ai::fetch_models(&state.http_client, &base_url, &api_key)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn test_ai_connection(
+    state: State<'_, AppState>,
+    base_url: String,
+    api_key: String,
+    model_name: Option<String>,
+) -> CmdResult<ConnectionTestResult> {
+    ai::test_connection(
+        &state.http_client,
+        &base_url,
+        &api_key,
+        model_name.as_deref(),
+    )
+    .await
+    .map_err(CommandError::from)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_lines)]
+pub async fn run_additional_passes(
+    state: State<'_, AppState>,
+    project_id: String,
+    extra_passes: u8,
+    channel: Channel<MultiPassEvent>,
+) -> CmdResult<()> {
+    if !(1..=MAX_EXTRA_PASSES).contains(&extra_passes) {
+        return Err(CommandError::new(
+            "invalid_input",
+            format!("число дополнительных прогонов должно быть от 1 до {MAX_EXTRA_PASSES}"),
+        ));
+    }
+
+    let settings = state.storage.load_settings().map_err(CommandError::from)?;
+
+    let detail = {
+        let storage = state.storage.clone();
+        let pid = project_id.clone();
+        tokio::task::spawn_blocking(move || storage.get_project(&pid))
+            .await
+            .map_err(|e| CommandError::new("runtime", e.to_string()))?
+            .map_err(CommandError::from)?
+            .ok_or_else(|| CommandError::new("not_found", "проект не найден"))?
+    };
+
+    if detail.segments.is_empty() {
+        return Err(CommandError::new(
+            "invalid_input",
+            "сначала выполните основную расшифровку (прогон 1)",
+        ));
+    }
+
+    let models_dir = settings.models_dir.clone();
+    let scanned = tokio::task::spawn_blocking(move || models::scan_models_dir(&models_dir))
+        .await
+        .map_err(|e| CommandError::new("runtime", e.to_string()))?
+        .map_err(CommandError::from)?;
+
+    let asr_model_path = models::find_model_by_role(
+        &scanned,
+        ModelRole::Asr,
+        settings.active_asr_model.as_deref(),
+    )
+    .ok_or_else(|| {
+        CommandError::new(
+            "model_missing",
+            "модель распознавания (.gguf) не найдена — скачайте Orukeet в настройках",
+        )
+    })?;
+
+    let vad_model_path = models::find_model_by_role(
+        &scanned,
+        ModelRole::Vad,
+        settings.active_vad_model.as_deref(),
+    );
+
+    let vocab_entries = {
+        let storage = state.storage.clone();
+        let profiles = tokio::task::spawn_blocking(move || storage.list_vocab_profiles())
+            .await
+            .map_err(|e| CommandError::new("runtime", e.to_string()))?
+            .map_err(CommandError::from)?;
+        vocabulary::collect_active_entries(&profiles)
+    };
+
+    // Cancel any previous run and register fresh cancellation tokens.
+    let _ = state.cancel_active_job();
+    let async_cancel = CancellationToken::new();
+    let native_cancel = NativeCancelToken::new();
+    state.set_active_job(Some(ActiveTranscription {
+        async_cancel: async_cancel.clone(),
+        native_cancel: native_cancel.clone(),
+    }));
+
+    let has_cached = state.engine.has_cached_audio(&project_id);
+    let total_passes = 1 + extra_passes;
+
+    let pcm = if has_cached {
+        None
+    } else {
+        let ffmpeg_status = {
+            let custom = settings.ffmpeg_path.clone();
+            tokio::task::spawn_blocking(move || media::detect_ffmpeg(custom.as_deref()))
+                .await
+                .map_err(|e| CommandError::new("runtime", e.to_string()))?
+        };
+        let ffmpeg_bin = ffmpeg_status.ffmpeg_path.ok_or_else(|| {
+            CommandError::new(
+                "ffmpeg_missing",
+                "ffmpeg не найден — необходим для повторного чтения аудиопотока 16 кГц",
+            )
+        })?;
+
+        let estimated_duration_ms = if detail.summary.duration_ms > 0 {
+            u64::try_from(detail.summary.duration_ms).ok()
+        } else if let Some(ref probe_bin) = ffmpeg_status.ffprobe_path {
+            media::probe_duration_ms(probe_bin, &detail.summary.media_path)
+                .await
+                .ok()
+        } else {
+            None
+        };
+
+        let _ = channel.send(MultiPassEvent::Stage {
+            project_id: project_id.clone(),
+            pass_number: 2,
+            total_passes,
+            stage: "extracting_audio".to_string(),
+            label: format!("извлечение аудио 16 кГц для {total_passes} прогонов"),
+            device_label: "FFmpeg".to_string(),
+            notice: None,
+        });
+
+        let extracted = match media::extract_audio_pcm_16k(
+            &ffmpeg_bin,
+            &detail.summary.media_path,
+            estimated_duration_ms,
+            &async_cancel,
+            |extracted_ms, total_ms| {
+                #[allow(clippy::cast_precision_loss)]
+                let pct = total_ms.map_or(20.0_f32, |tot| {
+                    if tot == 0 {
+                        20.0
+                    } else {
+                        ((extracted_ms as f32 / tot as f32) * 100.0).clamp(0.0, 99.0)
+                    }
+                });
+                let _ = channel.send(MultiPassEvent::Progress {
+                    project_id: project_id.clone(),
+                    pass_number: 2,
+                    total_passes,
+                    percent: pct,
+                    speed_xrt: None,
+                    label: "извлечение аудиопотока 16 кГц".to_string(),
+                    device_label: "FFmpeg".to_string(),
+                });
+            },
+        )
+        .await
+        {
+            Ok(samples) => samples,
+            Err(MeetupError::Cancelled) => {
+                let _ = channel.send(MultiPassEvent::Cancelled { project_id });
+                return Err(CommandError::from(MeetupError::Cancelled));
+            }
+            Err(err) => {
+                let _ = channel.send(MultiPassEvent::Failed {
+                    project_id,
+                    message: err.to_string(),
+                });
+                return Err(CommandError::from(err));
+            }
+        };
+        Some(extracted)
+    };
+
+    // Reconstruct speaker intervals from Pass 1 segments so speaker IDs remain consistent
+    // across all additional passes even after application restarts.
+    let fallback_speaker_intervals: Vec<SpeakerInterval> = detail
+        .segments
+        .iter()
+        .map(|s| SpeakerInterval {
+            speaker_id: s.speaker_id,
+            start_ms: s.start_ms,
+            end_ms: s.end_ms,
+            confidence: 1.0,
+        })
+        .collect();
+
+    let job = MultiPassJob {
+        project_id,
+        pcm,
+        fallback_speaker_intervals,
+        extra_passes,
+        asr_model_path,
+        vad_model_path,
+        speaker_count_hint: settings.speaker_count_hint,
+        device_preference: settings.device_preference,
+        cpu_threads: settings.cpu_threads,
+        unload_vram_after_run: settings.unload_vram_after_run,
+        language: settings.language,
+        base_vad_threshold: settings.vad_threshold,
+        vocab_entries,
+        base_vocab_boost: settings.vocab_boost_strength,
+        cancel_token: native_cancel,
+        storage: state.storage.clone(),
+        channel,
+    };
+
+    state
+        .engine
+        .submit_multipass(job)
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn get_multipass_bundle(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> CmdResult<MultipassBundleInfo> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || -> AppResult<MultipassBundleInfo> {
+        let detail = storage
+            .get_project(&project_id)?
+            .ok_or_else(|| MeetupError::InvalidInput("проект не найден".to_string()))?;
+        let profiles = storage.list_vocab_profiles()?;
+        let vocab = vocabulary::collect_active_entries(&profiles);
+        let content = render_multipass_bundle(&detail, &detail.passes, &vocab);
+        let saved_path =
+            write_multipass_bundle(&storage.bundles_dir(), &detail, &detail.passes, &vocab)?;
+        Ok(MultipassBundleInfo {
+            bundle_path: saved_path.to_string_lossy().into_owned(),
+            content,
+        })
+    })
+    .await
+    .map_err(|e| CommandError::new("runtime", e.to_string()))?
+    .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn export_multipass_bundle(
+    state: State<'_, AppState>,
+    project_id: String,
+    dest_path: String,
+) -> CmdResult<()> {
+    let storage = state.storage.clone();
+    let content = tokio::task::spawn_blocking(move || -> AppResult<String> {
+        let detail = storage
+            .get_project(&project_id)?
+            .ok_or_else(|| MeetupError::InvalidInput("проект не найден".to_string()))?;
+        let profiles = storage.list_vocab_profiles()?;
+        let vocab = vocabulary::collect_active_entries(&profiles);
+        let _ = write_multipass_bundle(&storage.bundles_dir(), &detail, &detail.passes, &vocab)?;
+        Ok(render_multipass_bundle(&detail, &detail.passes, &vocab))
+    })
+    .await
+    .map_err(|e| CommandError::new("runtime", e.to_string()))?
+    .map_err(CommandError::from)?;
+
+    tokio::fs::write(&dest_path, content)
+        .await
+        .map_err(MeetupError::from)
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn summarize_project(
+    state: State<'_, AppState>,
+    project_id: String,
+    include_extra_passes: bool,
+    include_vocabulary: Option<bool>,
+    custom_instructions: Option<String>,
+    channel: Channel<SummaryEvent>,
+) -> CmdResult<ProjectSummaryRecord> {
+    let storage = state.storage.clone();
+    let pid = project_id.clone();
+    let use_vocab = include_vocabulary.unwrap_or(true);
+
+    let (ai_settings, detail, vocab) = tokio::task::spawn_blocking(move || -> AppResult<_> {
+        let ai_settings = storage.load_ai_settings()?;
+        let detail = storage
+            .get_project(&pid)?
+            .ok_or_else(|| MeetupError::InvalidInput("проект не найден".to_string()))?;
+        let vocab = if use_vocab {
+            let profiles = storage.list_vocab_profiles()?;
+            vocabulary::collect_active_entries(&profiles)
+        } else {
+            Vec::new()
+        };
+        Ok((ai_settings, detail, vocab))
+    })
+    .await
+    .map_err(|e| CommandError::new("runtime", e.to_string()))?
+    .map_err(CommandError::from)?;
+
+    let _ = state.cancel_active_summary();
+    let cancel = CancellationToken::new();
+    state.set_active_summary(Some(cancel.clone()));
+
+    let res = ai::summarize_project_streaming(
+        &state.http_client,
+        &state.storage,
+        &ai_settings,
+        &detail,
+        &detail.passes,
+        &vocab,
+        include_extra_passes,
+        custom_instructions.as_deref(),
+        &cancel,
+        |ev| {
+            let _ = channel.send(ev);
+        },
+    )
+    .await;
+
+    state.set_active_summary(None);
+
+    match res {
+        Ok(record) => Ok(record),
+        Err(MeetupError::Cancelled) => Err(CommandError::from(MeetupError::Cancelled)),
+        Err(err) => {
+            let _ = channel.send(SummaryEvent::Failed {
+                project_id,
+                message: err.to_string(),
+            });
+            Err(CommandError::from(err))
+        }
+    }
+}
+
+#[must_use]
+#[tauri::command]
+pub fn cancel_summarization(state: State<'_, AppState>) -> bool {
+    state.cancel_active_summary()
+}
+
+#[tauri::command]
+pub async fn export_summary(
+    state: State<'_, AppState>,
+    project_id: String,
+    format: SummaryExportFormat,
+    dest_path: String,
+) -> CmdResult<()> {
+    let storage = state.storage.clone();
+    let rendered = tokio::task::spawn_blocking(move || -> AppResult<String> {
+        let detail = storage
+            .get_project(&project_id)?
+            .ok_or_else(|| MeetupError::InvalidInput("проект не найден".to_string()))?;
+        let summary = detail.ai_summary.ok_or_else(|| {
+            MeetupError::InvalidInput("в проекте ещё нет сгенерированного AI-резюме".to_string())
+        })?;
+        Ok(export_summary_text(
+            &detail.summary.title,
+            &summary.content_md,
+            format,
+        ))
+    })
+    .await
+    .map_err(|e| CommandError::new("runtime", e.to_string()))?
+    .map_err(CommandError::from)?;
+
+    tokio::fs::write(&dest_path, rendered)
+        .await
+        .map_err(MeetupError::from)
+        .map_err(CommandError::from)
 }
 
 async fn create_new_project(

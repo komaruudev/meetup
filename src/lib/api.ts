@@ -4,16 +4,24 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { openPath } from "@tauri-apps/plugin-opener";
 
 import type {
+  AiModelInfo,
+  AiSettings,
   AppSettings,
   BootstrapState,
+  ConnectionTestResult,
   DownloadEvent,
   ExportFormat,
   FfmpegStatus,
   HardwareSummary,
+  MultiPassEvent,
+  MultipassBundleInfo,
   ProjectDetail,
   ProjectSummary,
+  ProjectSummaryRecord,
   ScannedModel,
   SearchHit,
+  SummaryEvent,
+  SummaryExportFormat,
   TranscribeEvent,
   VocabEntry,
   VocabProfile,
@@ -135,6 +143,82 @@ export async function cancelTranscription(): Promise<boolean> {
   return invoke<boolean>("cancel_transcription");
 }
 
+export async function getAiSettings(): Promise<AiSettings> {
+  return invoke<AiSettings>("get_ai_settings");
+}
+
+export async function saveAiSettings(settings: AiSettings): Promise<AiSettings> {
+  return invoke<AiSettings>("save_ai_settings", { settings });
+}
+
+export async function fetchAiModels(baseUrl: string, apiKey: string): Promise<AiModelInfo[]> {
+  return invoke<AiModelInfo[]>("fetch_ai_models", { baseUrl, apiKey });
+}
+
+export async function testAiConnection(
+  baseUrl: string,
+  apiKey: string,
+  modelName?: string | null,
+): Promise<ConnectionTestResult> {
+  return invoke<ConnectionTestResult>("test_ai_connection", {
+    baseUrl,
+    apiKey,
+    modelName: modelName ?? null,
+  });
+}
+
+export async function runAdditionalPasses(
+  projectId: string,
+  extraPasses: number,
+  onEvent: (event: MultiPassEvent) => void,
+): Promise<void> {
+  const channel = new Channel<MultiPassEvent>();
+  channel.onmessage = onEvent;
+  return invoke<void>("run_additional_passes", {
+    projectId,
+    extraPasses,
+    channel,
+  });
+}
+
+export async function getMultipassBundle(projectId: string): Promise<MultipassBundleInfo> {
+  return invoke<MultipassBundleInfo>("get_multipass_bundle", { projectId });
+}
+
+export async function exportMultipassBundle(projectId: string, destPath: string): Promise<void> {
+  return invoke<void>("export_multipass_bundle", { projectId, destPath });
+}
+
+export async function summarizeProject(
+  projectId: string,
+  includeExtraPasses: boolean,
+  includeVocabulary: boolean,
+  customInstructions: string | null,
+  onEvent: (event: SummaryEvent) => void,
+): Promise<ProjectSummaryRecord> {
+  const channel = new Channel<SummaryEvent>();
+  channel.onmessage = onEvent;
+  return invoke<ProjectSummaryRecord>("summarize_project", {
+    projectId,
+    includeExtraPasses,
+    includeVocabulary,
+    customInstructions,
+    channel,
+  });
+}
+
+export async function cancelSummarization(): Promise<boolean> {
+  return invoke<boolean>("cancel_summarization");
+}
+
+export async function exportSummary(
+  projectId: string,
+  format: SummaryExportFormat,
+  destPath: string,
+): Promise<void> {
+  return invoke<void>("export_summary", { projectId, format, destPath });
+}
+
 export async function pickMediaFile(): Promise<string | null> {
   const selected = await open({
     multiple: false,
@@ -198,6 +282,29 @@ export async function pickExportDestination(
   return save({
     defaultPath: `${safeBase}.${format}`,
     title: `экспорт в ${format}`,
+    filters: [{ name: format.toUpperCase(), extensions: [format] }],
+  });
+}
+
+export async function pickMultipassExportDestination(
+  defaultTitle: string,
+): Promise<string | null> {
+  const safeBase = defaultTitle.replace(/[\\/:*?"<>|]+/g, "_").trim() || "meetup";
+  return save({
+    defaultPath: `${safeBase}.multipass.md`,
+    title: "экспорт мультипроходной расшифровки",
+    filters: [{ name: "Markdown", extensions: ["md"] }],
+  });
+}
+
+export async function pickSummaryExportDestination(
+  defaultTitle: string,
+  format: SummaryExportFormat,
+): Promise<string | null> {
+  const safeBase = defaultTitle.replace(/[\\/:*?"<>|]+/g, "_").trim() || "meetup";
+  return save({
+    defaultPath: `${safeBase}.summary.${format}`,
+    title: `экспорт резюме в ${format}`,
     filters: [{ name: format.toUpperCase(), extensions: [format] }],
   });
 }

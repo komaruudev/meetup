@@ -53,9 +53,9 @@
 
   <main class="relative flex flex-1 min-h-0 overflow-hidden">
     {#if appStore.activeProject}
-      <!-- Split-View Studio: sticky 16:9 media player left + virtualized synced transcript right -->
+      <!-- Split-View Studio: sticky 16:9 media stage left + transcript / AI summary studio right -->
       <div
-        class="grid flex-1 min-h-0 grid-cols-1 lg:grid-cols-[minmax(400px,46%)_1fr] gap-4 p-4 overflow-hidden"
+        class="grid flex-1 min-h-0 grid-cols-1 lg:grid-cols-[minmax(390px,43%)_1fr] gap-4 p-4 overflow-hidden"
       >
         <div class="min-h-0 overflow-y-auto pr-0.5">
           <VideoPlayer />
@@ -69,7 +69,7 @@
     <!-- Subtle drop overlay when dragging a file over an open project -->
     {#if isDragHovering && appStore.activeProject}
       <div
-        class="pointer-events-none fixed inset-4 top-14 z-30 rounded-3xl border-2 border-dashed border-[#A8C7FA]/60 bg-[#0B0E14]/70 flex items-center justify-center"
+        class="pointer-events-none fixed inset-4 top-14 z-30 rounded-[24px] border-2 border-dashed border-[#A8C7FA]/55 bg-[#090D14]/75 flex items-center justify-center"
       >
         <span class="font-display text-[17px] text-[#A8C7FA]">
           отпустите файл для новой расшифровки
@@ -78,7 +78,7 @@
     {/if}
   </main>
 
-  <!-- Floating non-blocking pipeline status pill -->
+  <!-- Floating non-blocking pipeline status pill (handles primary transcription + multi-pass) -->
   <StatusPill />
 
   <!-- Quiet drawers & modals -->
@@ -88,20 +88,20 @@
 
   <!-- Soft transient toast -->
   {#if appStore.toast}
-    <div class="fixed top-14 right-5 z-50">
+    <div class="fixed top-14 right-5 z-50 max-w-[min(420px,90vw)]">
       <div
-        class="glass-floating rounded-full px-4 py-2 text-[13px] flex items-center gap-2"
+        class="glass-floating rounded-full px-4 py-2 text-[12.5px] flex items-center gap-2.5"
         class:text-[#81C995]={appStore.toast.tone === "success"}
         class:text-[#F28B82]={appStore.toast.tone === "error"}
         class:text-[#E8EAED]={appStore.toast.tone === "info"}
       >
         <span
-          class="h-2 w-2 rounded-full"
+          class="h-2 w-2 rounded-full shrink-0"
           class:bg-[#81C995]={appStore.toast.tone === "success"}
           class:bg-[#F28B82]={appStore.toast.tone === "error"}
           class:bg-[#A8C7FA]={appStore.toast.tone === "info"}
         ></span>
-        <span>{appStore.toast.text}</span>
+        <span class="leading-snug">{appStore.toast.text}</span>
       </div>
     </div>
   {/if}

@@ -1,0 +1,182 @@
+import { parseTimestampToMs } from "./format";
+
+export type InlineToken =
+  | { kind: "text"; text: string }
+  | { kind: "bold"; text: string }
+  | { kind: "italic"; text: string }
+  | { kind: "code"; text: string }
+  | { kind: "timestamp"; label: string; ms: number };
+
+export type MarkdownBlock =
+  | { kind: "heading"; level: 1 | 2 | 3 | 4; tokens: InlineToken[] }
+  | { kind: "paragraph"; tokens: InlineToken[] }
+  | { kind: "list"; ordered: boolean; items: InlineToken[][] }
+  | { kind: "quote"; tokens: InlineToken[] }
+  | { kind: "code"; lang: string; text: string }
+  | { kind: "divider" };
+
+/**
+ * Parse inline Markdown formatting plus clickable `[MM:SS]` / `[HH:MM:SS]` timestamps
+ * into structured tokens without using unsafe HTML injection.
+ */
+export function parseInlineTokens(source: string): InlineToken[] {
+  const tokens: InlineToken[] = [];
+  // Matches: [MM:SS] / [HH:MM:SS], `code`, **bold**, __bold__, *italic*
+  const pattern =
+    /\[(\d{1,2}:\d{2}(?::\d{2})?)\]|`([^`\n]+)`|\*\*([^*\n]+?)\*\*|__([^_\n]+?)__|\*([^*\n]+?)\*/g;
+
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = pattern.exec(source)) !== null) {
+    if (match.index > cursor) {
+      tokens.push({ kind: "text", text: source.slice(cursor, match.index) });
+    }
+
+    if (match[1] !== undefined) {
+      const ms = parseTimestampToMs(match[1]);
+      if (ms !== null) {
+        tokens.push({ kind: "timestamp", label: match[1], ms });
+      } else {
+        tokens.push({ kind: "text", text: match[0] });
+      }
+    } else if (match[2] !== undefined) {
+      tokens.push({ kind: "code", text: match[2] });
+    } else if (match[3] !== undefined) {
+      tokens.push({ kind: "bold", text: match[3] });
+    } else if (match[4] !== undefined) {
+      tokens.push({ kind: "bold", text: match[4] });
+    } else if (match[5] !== undefined) {
+      tokens.push({ kind: "italic", text: match[5] });
+    }
+
+    cursor = match.index + match[0].length;
+  }
+
+  if (cursor < source.length) {
+    tokens.push({ kind: "text", text: source.slice(cursor) });
+  }
+
+  return tokens;
+}
+
+/**
+ * Streaming-safe Markdown block parser for Russian AI meeting summaries.
+ */
+export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
+  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  const blocks: MarkdownBlock[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+
+    if (!trimmed) {
+      i += 1;
+      continue;
+    }
+
+    // Fenced code block
+    if (trimmed.startsWith("```")) {
+      const lang = trimmed.slice(3).trim();
+      const codeLines: string[] = [];
+      i += 1;
+      while (i < lines.length && !lines[i].trim().startsWith("```")) {
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      blocks.push({ kind: "code", lang, text: codeLines.join("\n") });
+      continue;
+    }
+
+    // Horizontal divider
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      blocks.push({ kind: "divider" });
+      i += 1;
+      continue;
+    }
+
+    // Headings (# .. ####)
+    const headingMatch = /^(#{1,4})\s+(.+)$/.exec(trimmed);
+    if (headingMatch) {
+      const level = Math.min(4, headingMatch[1].length) as 1 | 2 | 3 | 4;
+      blocks.push({
+        kind: "heading",
+        level,
+        tokens: parseInlineTokens(headingMatch[2].trim()),
+      });
+      i += 1;
+      continue;
+    }
+
+    // Blockquote
+    if (trimmed.startsWith(">")) {
+      const quoteLines: string[] = [];
+      while (i < lines.length && lines[i].trim().startsWith(">")) {
+        quoteLines.push(lines[i].trim().replace(/^>\s?/, ""));
+        i += 1;
+      }
+      blocks.push({
+        kind: "quote",
+        tokens: parseInlineTokens(quoteLines.join(" ")),
+      });
+      continue;
+    }
+
+    // Unordered list
+    if (/^[-*•]\s+/.test(trimmed)) {
+      const items: InlineToken[][] = [];
+      while (i < lines.length) {
+        const cur = lines[i].trim();
+        const itemMatch = /^[-*•]\s+(.+)$/.exec(cur);
+        if (!itemMatch) break;
+        items.push(parseInlineTokens(itemMatch[1].trim()));
+        i += 1;
+      }
+      blocks.push({ kind: "list", ordered: false, items });
+      continue;
+    }
+
+    // Ordered list
+    if (/^\d+[.)]\s+/.test(trimmed)) {
+      const items: InlineToken[][] = [];
+      while (i < lines.length) {
+        const cur = lines[i].trim();
+        const itemMatch = /^\d+[.)]\s+(.+)$/.exec(cur);
+        if (!itemMatch) break;
+        items.push(parseInlineTokens(itemMatch[1].trim()));
+        i += 1;
+      }
+      blocks.push({ kind: "list", ordered: true, items });
+      continue;
+    }
+
+    // Paragraph (coalesce contiguous non-special lines)
+    const paraLines: string[] = [trimmed];
+    i += 1;
+    while (i < lines.length) {
+      const next = lines[i].trim();
+      if (
+        !next ||
+        next.startsWith("#") ||
+        next.startsWith("```") ||
+        next.startsWith(">") ||
+        /^[-*•]\s+/.test(next) ||
+        /^\d+[.)]\s+/.test(next) ||
+        /^(-{3,}|\*{3,}|_{3,})$/.test(next)
+      ) {
+        break;
+      }
+      paraLines.push(next);
+      i += 1;
+    }
+    blocks.push({
+      kind: "paragraph",
+      tokens: parseInlineTokens(paraLines.join(" ")),
+    });
+  }
+
+  return blocks;
+}

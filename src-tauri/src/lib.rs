@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod commands;
 pub mod diarization;
 pub mod engine;
@@ -80,7 +81,9 @@ pub fn run() {
             let engine = EngineHandle::spawn()
                 .context("не удалось запустить фоновый движок распознавания")?;
 
-            app.manage(AppState::new(storage, engine));
+            let state = AppState::try_new(storage, engine)
+                .context("не удалось инициализировать состояние приложения")?;
+            app.manage(state);
 
             if let Some(window) = app.get_webview_window("main") {
                 apply_window_vibrancy(&window);
@@ -111,6 +114,16 @@ pub fn run() {
             commands::export_transcript,
             commands::start_transcription,
             commands::cancel_transcription,
+            commands::get_ai_settings,
+            commands::save_ai_settings,
+            commands::fetch_ai_models,
+            commands::test_ai_connection,
+            commands::run_additional_passes,
+            commands::get_multipass_bundle,
+            commands::export_multipass_bundle,
+            commands::summarize_project,
+            commands::cancel_summarization,
+            commands::export_summary,
         ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {

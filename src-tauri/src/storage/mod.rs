@@ -6,6 +6,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::ai::{AiSettings, ProjectSummaryRecord};
 use crate::diarization::{DialogueSegment, TimedWord};
 use crate::error::AppResult;
 use crate::hardware::DevicePreference;
@@ -77,6 +78,10 @@ pub struct ProjectSummary {
     pub device_label: Option<String>,
     pub segment_count: i64,
     pub speaker_count: i64,
+    #[serde(default)]
+    pub extra_pass_count: i64,
+    #[serde(default)]
+    pub has_ai_summary: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -90,13 +95,30 @@ pub struct SpeakerMeta {
     pub color_index: i32,
 }
 
-/// Complete loaded meetup project with speakers and time-synced dialogue segments.
+/// Additional STT hypothesis pass stored for multi-pass consensus & AI reconciliation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptPass {
+    pub id: String,
+    pub project_id: String,
+    pub pass_number: i32,
+    pub label: String,
+    pub params_summary: String,
+    pub segments: Vec<DialogueSegment>,
+    pub created_at: i64,
+}
+
+/// Complete loaded meetup project with speakers, primary dialogue segments, extra passes, and AI summary.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectDetail {
     pub summary: ProjectSummary,
     pub speakers: Vec<SpeakerMeta>,
     pub segments: Vec<DialogueSegment>,
+    #[serde(default)]
+    pub passes: Vec<TranscriptPass>,
+    #[serde(default)]
+    pub ai_summary: Option<ProjectSummaryRecord>,
 }
 
 /// Cross-project FTS5 search hit.
@@ -208,9 +230,45 @@ impl Storage {
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS transcript_passes (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                pass_number INTEGER NOT NULL,
+                label TEXT NOT NULL,
+                params_summary TEXT NOT NULL,
+                segments_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                UNIQUE (project_id, pass_number),
+                FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_transcript_passes_project
+                ON transcript_passes (project_id, pass_number);
+
+            CREATE TABLE IF NOT EXISTS project_summaries (
+                project_id TEXT PRIMARY KEY,
+                model_name TEXT NOT NULL,
+                preset TEXT NOT NULL,
+                include_extra_passes INTEGER NOT NULL DEFAULT 0,
+                custom_instructions TEXT,
+                content_md TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
             );",
         )?;
         Ok(())
+    }
+
+    /// Directory where unified `<meetup_name>.multipass.md` bundles are persisted.
+    #[must_use]
+    pub fn bundles_dir(&self) -> PathBuf {
+        self.db_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("bundles")
     }
 
     fn seed_defaults(&self) -> AppResult<()> {
@@ -277,6 +335,41 @@ impl Storage {
         Ok(())
     }
 
+    /// Load OpenAI-compatible AI provider settings (with optional empty `api_key`).
+    ///
+    /// # Errors
+    /// Returns an error if SQLite query fails.
+    pub fn load_ai_settings(&self) -> AppResult<AiSettings> {
+        let conn = self.connect()?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = 'ai_settings'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        Ok(match raw {
+            Some(json) => serde_json::from_str::<AiSettings>(&json).unwrap_or_default(),
+            None => AiSettings::default(),
+        })
+    }
+
+    /// Persist OpenAI-compatible AI provider settings.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite or JSON serialization fails.
+    pub fn save_ai_settings(&self, settings: &AiSettings) -> AppResult<()> {
+        let conn = self.connect()?;
+        let json = serde_json::to_string(settings)?;
+        conn.execute(
+            "INSERT INTO settings (key, value_json) VALUES ('ai_settings', ?1)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+            params![json],
+        )?;
+        Ok(())
+    }
+
     /// Create or refresh a meetup project record for a local video/audio file.
     ///
     /// # Errors
@@ -319,6 +412,8 @@ impl Storage {
             device_label: device_label.map(str::to_string),
             segment_count: 0,
             speaker_count: 0,
+            extra_pass_count: 0,
+            has_ai_summary: false,
             created_at: now,
             updated_at: now,
         })
@@ -440,7 +535,9 @@ impl Storage {
             "SELECT p.id, p.title, p.media_path, p.duration_ms, p.language, p.model_name,
                     p.device_label, p.created_at, p.updated_at,
                     (SELECT COUNT(*) FROM segments s WHERE s.project_id = p.id) AS seg_count,
-                    (SELECT COUNT(*) FROM speakers sp WHERE sp.project_id = p.id) AS spk_count
+                    (SELECT COUNT(*) FROM speakers sp WHERE sp.project_id = p.id) AS spk_count,
+                    (SELECT COUNT(*) FROM transcript_passes tp WHERE tp.project_id = p.id) AS pass_count,
+                    EXISTS(SELECT 1 FROM project_summaries ps WHERE ps.project_id = p.id) AS has_summary
              FROM projects p
              ORDER BY p.updated_at DESC",
         )?;
@@ -458,6 +555,8 @@ impl Storage {
                 updated_at: row.get(8)?,
                 segment_count: row.get(9)?,
                 speaker_count: row.get(10)?,
+                extra_pass_count: row.get(11)?,
+                has_ai_summary: row.get::<_, i32>(12)? != 0,
             })
         })?;
 
@@ -479,7 +578,9 @@ impl Storage {
                 "SELECT p.id, p.title, p.media_path, p.duration_ms, p.language, p.model_name,
                         p.device_label, p.created_at, p.updated_at,
                         (SELECT COUNT(*) FROM segments s WHERE s.project_id = p.id) AS seg_count,
-                        (SELECT COUNT(*) FROM speakers sp WHERE sp.project_id = p.id) AS spk_count
+                        (SELECT COUNT(*) FROM speakers sp WHERE sp.project_id = p.id) AS spk_count,
+                        (SELECT COUNT(*) FROM transcript_passes tp WHERE tp.project_id = p.id) AS pass_count,
+                        EXISTS(SELECT 1 FROM project_summaries ps WHERE ps.project_id = p.id) AS has_summary
                  FROM projects p
                  WHERE p.id = ?1",
                 params![project_id],
@@ -496,6 +597,8 @@ impl Storage {
                         updated_at: row.get(8)?,
                         segment_count: row.get(9)?,
                         speaker_count: row.get(10)?,
+                        extra_pass_count: row.get(11)?,
+                        has_ai_summary: row.get::<_, i32>(12)? != 0,
                     })
                 },
             )
@@ -553,10 +656,15 @@ impl Storage {
             });
         }
 
+        let passes = Self::query_transcript_passes(&conn, project_id)?;
+        let ai_summary = Self::query_project_summary(&conn, project_id)?;
+
         Ok(Some(ProjectDetail {
             summary,
             speakers,
             segments,
+            passes,
+            ai_summary,
         }))
     }
 
@@ -746,6 +854,197 @@ impl Storage {
         Ok(())
     }
 
+    /// Save or replace a single additional transcription pass (`pass_number >= 2`) for a project.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite or JSON serialization fails.
+    pub fn save_transcript_pass(
+        &self,
+        project_id: &str,
+        pass_number: i32,
+        label: &str,
+        params_summary: &str,
+        segments: &[DialogueSegment],
+    ) -> AppResult<TranscriptPass> {
+        let conn = self.connect()?;
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().timestamp();
+        let segments_json = serde_json::to_string(segments)?;
+
+        conn.execute(
+            "INSERT INTO transcript_passes (id, project_id, pass_number, label, params_summary, segments_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(project_id, pass_number) DO UPDATE SET
+                label = excluded.label,
+                params_summary = excluded.params_summary,
+                segments_json = excluded.segments_json,
+                created_at = excluded.created_at",
+            params![id, project_id, pass_number, label, params_summary, segments_json, now],
+        )?;
+
+        conn.execute(
+            "UPDATE projects SET updated_at = ?2 WHERE id = ?1",
+            params![project_id, now],
+        )?;
+
+        Ok(TranscriptPass {
+            id,
+            project_id: project_id.to_string(),
+            pass_number,
+            label: label.to_string(),
+            params_summary: params_summary.to_string(),
+            segments: segments.to_vec(),
+            created_at: now,
+        })
+    }
+
+    /// Delete stale extra passes above `max_pass_number` (e.g. when re-running with fewer passes).
+    ///
+    /// # Errors
+    /// Returns an error if the delete query fails.
+    pub fn clear_transcript_passes_above(
+        &self,
+        project_id: &str,
+        max_pass_number: i32,
+    ) -> AppResult<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "DELETE FROM transcript_passes WHERE project_id = ?1 AND pass_number > ?2",
+            params![project_id, max_pass_number],
+        )?;
+        Ok(())
+    }
+
+    /// List all extra transcription passes for a project ordered by `pass_number`.
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite query fails.
+    pub fn list_transcript_passes(&self, project_id: &str) -> AppResult<Vec<TranscriptPass>> {
+        let conn = self.connect()?;
+        Self::query_transcript_passes(&conn, project_id)
+    }
+
+    fn query_transcript_passes(
+        conn: &Connection,
+        project_id: &str,
+    ) -> AppResult<Vec<TranscriptPass>> {
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, pass_number, label, params_summary, segments_json, created_at
+             FROM transcript_passes
+             WHERE project_id = ?1
+             ORDER BY pass_number ASC",
+        )?;
+        let rows = stmt.query_map(params![project_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i32>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+            ))
+        })?;
+
+        let mut passes = Vec::new();
+        for row in rows {
+            let (id, pid, pass_number, label, params_summary, segments_json, created_at) = row?;
+            let segments: Vec<DialogueSegment> =
+                serde_json::from_str(&segments_json).unwrap_or_default();
+            passes.push(TranscriptPass {
+                id,
+                project_id: pid,
+                pass_number,
+                label,
+                params_summary,
+                segments,
+                created_at,
+            });
+        }
+        Ok(passes)
+    }
+
+    /// Save or update the generated AI summary for a project.
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite write fails.
+    pub fn save_project_summary(
+        &self,
+        record: &ProjectSummaryRecord,
+    ) -> AppResult<ProjectSummaryRecord> {
+        let conn = self.connect()?;
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "INSERT INTO project_summaries (
+                project_id, model_name, preset, include_extra_passes,
+                custom_instructions, content_md, created_at, updated_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(project_id) DO UPDATE SET
+                model_name = excluded.model_name,
+                preset = excluded.preset,
+                include_extra_passes = excluded.include_extra_passes,
+                custom_instructions = excluded.custom_instructions,
+                content_md = excluded.content_md,
+                updated_at = excluded.updated_at",
+            params![
+                record.project_id,
+                record.model_name,
+                record.preset,
+                i32::from(record.include_extra_passes),
+                record.custom_instructions,
+                record.content_md,
+                record.created_at,
+                now,
+            ],
+        )?;
+        conn.execute(
+            "UPDATE projects SET updated_at = ?2 WHERE id = ?1",
+            params![record.project_id, now],
+        )?;
+
+        Ok(ProjectSummaryRecord {
+            updated_at: now,
+            ..record.clone()
+        })
+    }
+
+    /// Load persisted AI summary for a project if one exists.
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite query fails.
+    pub fn get_project_summary(&self, project_id: &str) -> AppResult<Option<ProjectSummaryRecord>> {
+        let conn = self.connect()?;
+        Self::query_project_summary(&conn, project_id)
+    }
+
+    fn query_project_summary(
+        conn: &Connection,
+        project_id: &str,
+    ) -> AppResult<Option<ProjectSummaryRecord>> {
+        conn.query_row(
+            "SELECT project_id, model_name, preset, include_extra_passes,
+                    custom_instructions, content_md, created_at, updated_at
+             FROM project_summaries
+             WHERE project_id = ?1",
+            params![project_id],
+            |row| {
+                Ok(ProjectSummaryRecord {
+                    project_id: row.get(0)?,
+                    model_name: row.get(1)?,
+                    preset: row.get(2)?,
+                    include_extra_passes: row.get::<_, i32>(3)? != 0,
+                    custom_instructions: row.get(4)?,
+                    content_md: row.get(5)?,
+                    created_at: row.get(6)?,
+                    updated_at: row.get(7)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     /// Build a speaker ID -> display name lookup map for exporting a project.
     #[must_use]
     pub fn speaker_map(speakers: &[SpeakerMeta]) -> HashMap<i32, String> {
@@ -850,6 +1149,40 @@ mod tests {
         let reloaded = storage.load_settings()?;
         assert!(!reloaded.diarization_enabled);
         assert!((reloaded.vocab_boost_strength - 0.9).abs() < 1e-5);
+
+        // AI settings persistence with empty optional api_key
+        let ai_cfg = AiSettings {
+            base_url: "http://127.0.0.1:11434/v1".to_string(),
+            api_key: String::new(),
+            model_name: "qwen2.5:14b".to_string(),
+            system_prompt_preset: "technical_deep_dive".to_string(),
+            temperature: 0.2,
+        };
+        storage.save_ai_settings(&ai_cfg)?;
+        let ai_reloaded = storage.load_ai_settings()?;
+        assert_eq!(ai_reloaded.api_key, "");
+        assert_eq!(ai_reloaded.model_name, "qwen2.5:14b");
+
+        // Multi-pass & AI summary persistence
+        storage.save_transcript_pass(&proj.id, 2, "beam + словарь", "BeamSearch", &segments)?;
+        storage.save_project_summary(&ProjectSummaryRecord {
+            project_id: proj.id.clone(),
+            model_name: "qwen2.5:14b".to_string(),
+            preset: "meetup_standard".to_string(),
+            include_extra_passes: true,
+            custom_instructions: None,
+            content_md: "## краткое резюме\nГотово.".to_string(),
+            created_at: 100,
+            updated_at: 100,
+        })?;
+        let refreshed = storage
+            .get_project(&proj.id)?
+            .ok_or("project should exist")?;
+        assert_eq!(refreshed.passes.len(), 1);
+        assert_eq!(refreshed.passes[0].pass_number, 2);
+        assert!(refreshed.ai_summary.is_some());
+        assert_eq!(refreshed.summary.extra_pass_count, 1);
+        assert!(refreshed.summary.has_ai_summary);
 
         Ok(())
     }

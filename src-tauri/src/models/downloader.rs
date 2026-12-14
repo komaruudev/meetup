@@ -15,7 +15,12 @@ use crate::models::CatalogModel;
 
 /// Streaming progress updates for model downloads over Tauri IPC.
 #[derive(Debug, Clone, Serialize)]
-#[serde(tag = "event", content = "data", rename_all = "camelCase")]
+#[serde(
+    tag = "event",
+    content = "data",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum DownloadEvent {
     Started {
         model_id: String,

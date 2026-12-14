@@ -29,23 +29,42 @@
       exporting = false;
     }
   }
+
+  async function handleExportBundle() {
+    open = false;
+    exporting = true;
+    try {
+      await appStore.exportMultipassFile();
+    } finally {
+      exporting = false;
+    }
+  }
 </script>
 
-<div class="relative">
+<div class="relative shrink-0">
   <button
     type="button"
     disabled={exporting || !appStore.activeProject || appStore.activeProject.segments.length === 0}
     onclick={() => (open = !open)}
-    class="glass-chip rounded-full px-3.5 py-1.5 text-[12px] text-[#E8EAED] disabled:opacity-40 cursor-pointer flex items-center gap-1.5"
+    class="glass-chip rounded-full px-3 py-1.5 text-[12px] text-[#E8EAED] disabled:opacity-40 cursor-pointer flex items-center gap-1.5"
   >
+    <svg class="h-3.5 w-3.5 text-[#9AA0A6]" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+      <path d="M8 2.5v7.5m0 0l-2.8-2.8M8 10l2.8-2.8" stroke-linecap="round" stroke-linejoin="round" />
+      <path d="M3 11.8v1.2a1 1 0 001 1h8a1 1 0 001-1v-1.2" stroke-linecap="round" />
+    </svg>
     <span>экспорт</span>
-    <svg class="h-3 w-3 text-[#9AA0A6]" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
+    <svg
+      class={`h-3 w-3 text-[#9AA0A6] calm-transition ${open ? "rotate-180" : ""}`}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.5"
+    >
       <path d="M4.5 6.5L8 10l3.5-3.5" stroke-linecap="round" stroke-linejoin="round" />
     </svg>
   </button>
 
   {#if open}
-    <!-- Backdrop click closer -->
     <button
       type="button"
       aria-label="закрыть меню"
@@ -54,18 +73,30 @@
     ></button>
 
     <div
-      class="glass-floating absolute right-0 mt-2 w-56 rounded-2xl p-1.5 z-40 flex flex-col gap-0.5"
+      class="glass-floating absolute right-0 mt-2 w-60 rounded-[18px] p-1.5 z-40 flex flex-col gap-0.5"
     >
       {#each formats as fmt (fmt.id)}
         <button
           type="button"
           onclick={() => handleExport(fmt.id)}
-          class="w-full rounded-xl px-3 py-2 text-left hover:bg-white/[0.09] calm-transition flex items-center justify-between gap-2 cursor-pointer"
+          class="w-full rounded-[12px] px-3 py-2 text-left hover:bg-white/[0.08] calm-transition flex items-center justify-between gap-2 cursor-pointer"
         >
           <span class="text-[12px] text-[#9AA0A6]">{fmt.hint}</span>
           <span class="font-mono-tabular text-[11px] text-[#A8C7FA]">{fmt.label}</span>
         </button>
       {/each}
+
+      {#if appStore.completedPassCount > 1}
+        <div class="my-1 border-t border-white/[0.08]"></div>
+        <button
+          type="button"
+          onclick={handleExportBundle}
+          class="w-full rounded-[12px] px-3 py-2 text-left hover:bg-white/[0.08] calm-transition flex items-center justify-between gap-2 cursor-pointer"
+        >
+          <span class="text-[12px] text-[#E8EAED]">общий файл прогонов</span>
+          <span class="font-mono-tabular text-[11px] text-[#81C995]">MD</span>
+        </button>
+      {/if}
     </div>
   {/if}
 </div>
