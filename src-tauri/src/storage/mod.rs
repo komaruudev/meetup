@@ -885,6 +885,28 @@ impl Storage {
         })
     }
 
+    /// Relink the original recording without changing its transcript or history.
+    ///
+    /// # Errors
+    /// Returns an error if the project or its previous path has changed.
+    pub fn relink_project_media(
+        &self,
+        project_id: &str,
+        expected_path: &str,
+        new_path: &str,
+    ) -> AppResult<()> {
+        let changed = self.connect()?.execute(
+            "UPDATE projects SET media_path = ?3 WHERE id = ?1 AND media_path = ?2",
+            params![project_id, expected_path, new_path],
+        )?;
+        if changed != 1 {
+            return Err(MeetupError::InvalidInput(
+                "путь к записи изменился или проект недоступен".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Rename a meetup project title.
     ///
     /// # Errors
@@ -1456,6 +1478,32 @@ fn sanitize_fts_query(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relinking_media_keeps_project_data_and_checks_the_old_path() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+        let storage = Storage::open(dir.path().join("test.db"), dir.path().join("models"))?;
+        let project = storage.create_project("meeting", "old.mp4", 90_000, None, None, None)?;
+        storage.set_project_bookmark(&project.id, 4050, true)?;
+        assert!(storage
+            .relink_project_media(&project.id, "different.mp4", "other.mp4")
+            .is_err());
+        storage.relink_project_media(&project.id, "old.mp4", "moved.mp4")?;
+        let saved = storage
+            .get_project(&project.id)?
+            .ok_or_else(|| MeetupError::InvalidInput("project should exist".to_string()))?;
+        assert_eq!(saved.summary.media_path, "moved.mp4");
+        assert_eq!(saved.summary.updated_at, project.updated_at);
+        assert_eq!(saved.summary.title, "meeting");
+        assert_eq!(
+            storage.list_project_bookmarks(&project.id)?,
+            [bookmark(4050, None)]
+        );
+        assert!(storage
+            .relink_project_media(&project.id, "old.mp4", "other.mp4")
+            .is_err());
+        Ok(())
+    }
 
     #[test]
     fn playback_position_persists_without_affecting_other_projects_or_recency() -> AppResult<()> {

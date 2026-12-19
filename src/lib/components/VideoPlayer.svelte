@@ -13,6 +13,8 @@
   let isAudioOnlyExt = $state(false);
   let hasVisualTrack = $state(true);
   let mediaLoadFailed = $state(false);
+  let pickingRecording = $state(false);
+  let mediaRevision = $state(0);
   let savedPosition = $state<number | null>(null);
   let resumeDismissed = $state(false);
   let latestSample: { key: string; projectId: string; positionMs: number } | null = null;
@@ -49,7 +51,7 @@
     appStore.activeProject ? mediaAssetUrl(appStore.activeProject.summary.mediaPath) : "",
   );
 
-  let mediaKey = $derived(JSON.stringify([appStore.activeProject?.summary.id, mediaSrc]));
+  let mediaKey = $derived(JSON.stringify([appStore.activeProject?.summary.id, mediaSrc, mediaRevision]));
 
   let activeLoop = $derived(
     appStore.segmentLoop?.projectId === appStore.activeProject?.summary.id
@@ -302,6 +304,23 @@
     }
   }
 
+  async function pickRelocatedRecording() {
+    const project = appStore.activeProject?.summary;
+    if (!project || pickingRecording || appStore.pipeline.active) return;
+    const { id, mediaPath } = project;
+    pickingRecording = true;
+    try {
+      const restored = await appStore.pickRelocatedRecording(id, mediaPath);
+      const current = appStore.activeProject?.summary;
+      if (restored && current?.id === id && current.mediaPath === mediaPath) {
+        mediaLoadFailed = false;
+        mediaRevision += 1;
+      }
+    } finally {
+      pickingRecording = false;
+    }
+  }
+
   function handleMediaError(element: HTMLVideoElement) {
     if (!isCurrentVideo(element)) return;
     metadataVideo = null;
@@ -441,6 +460,18 @@
           </button>
         {/if}
       </div>
+
+      {#if mediaLoadFailed}
+        <div class="flex flex-wrap items-center gap-2 rounded-[16px] border border-white/[0.08] px-3 py-2 text-[12px]">
+          <p class="min-w-0 flex-1 text-[#9AA0A6]">если запись была перемещена, выберите тот же файл</p>
+          <button
+            type="button"
+            onclick={pickRelocatedRecording}
+            disabled={pickingRecording || appStore.pipeline.active}
+            class="glass-btn-tonal rounded-full px-3 py-1 text-[12px] cursor-pointer disabled:opacity-40"
+          >указать файл записи</button>
+        </div>
+      {/if}
 
       <!-- Cleaner speaker timeline scrubber with hover timestamp preview -->
       <div class="px-1 flex flex-col gap-2">

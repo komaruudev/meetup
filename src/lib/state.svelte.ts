@@ -332,6 +332,35 @@ export class MeetupStore {
     }
   }
 
+  async pickRelocatedRecording(projectId: string, expectedPath: string): Promise<boolean> {
+    const isCurrent = () =>
+      this.activeProject?.summary.id === projectId && this.activeProject.summary.mediaPath === expectedPath;
+    if (!isCurrent() || this.pipeline.active) return false;
+
+    try {
+      const nextPath = await api.pickMediaFile();
+      if (!nextPath || !isCurrent() || this.pipeline.active) return false;
+      await api.relinkProjectMedia(projectId, expectedPath, nextPath);
+      this.projects = this.projects.map((project) =>
+        project.id === projectId && project.mediaPath === expectedPath
+          ? { ...project, mediaPath: nextPath }
+          : project,
+      );
+      const active = this.activeProject;
+      if (active?.summary.id !== projectId || active.summary.mediaPath !== expectedPath) return false;
+      this.clearSegmentLoop();
+      this.seekRequestMs = null;
+      this.currentTimeMs = 0;
+      this.isPlaying = false;
+      active.summary.mediaPath = nextPath;
+      this.showToast("файл записи указан", "success");
+      return true;
+    } catch (error) {
+      if (isCurrent()) this.showToast(api.extractErrorMessage(error), "error");
+      return false;
+    }
+  }
+
   async updateProjectTitle(projectId: string, title: string): Promise<void> {
     const trimmed = title.trim();
     if (!trimmed) return;

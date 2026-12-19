@@ -52,6 +52,68 @@ fn configure_hidden_std_command(cmd: &mut std::process::Command) {
     }
 }
 
+fn is_local_absolute_path(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// Validate a path picked for an existing recording without opening the media stream.
+///
+/// # Errors
+/// Returns an error for a remote, missing, non-regular or unsupported file.
+pub fn validate_relinked_media(path: &Path) -> AppResult<()> {
+    const EXTENSIONS: &[&str] = &[
+        "mp4", "mkv", "mov", "webm", "avi", "m4v", "mp3", "wav", "m4a", "flac", "ogg", "opus",
+    ];
+    if !is_local_absolute_path(path) {
+        return Err(MeetupError::InvalidInput(
+            "укажите локальный файл записи".to_string(),
+        ));
+    }
+    let has_supported_extension = |candidate: &Path| {
+        candidate
+            .extension()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|extension| {
+                EXTENSIONS
+                    .iter()
+                    .any(|allowed| extension.eq_ignore_ascii_case(allowed))
+            })
+    };
+    if !has_supported_extension(path) {
+        return Err(MeetupError::InvalidInput(
+            "формат файла записи не поддерживается".to_string(),
+        ));
+    }
+    let resolved = std::fs::canonicalize(path)
+        .map_err(|_| MeetupError::InvalidInput("файл записи не найден".to_string()))?;
+    if !has_supported_extension(&resolved) {
+        return Err(MeetupError::InvalidInput(
+            "формат файла записи не поддерживается".to_string(),
+        ));
+    }
+    if !is_local_absolute_path(&resolved) || !resolved.metadata()?.is_file() {
+        return Err(MeetupError::InvalidInput(
+            "укажите обычный локальный файл записи".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Detect `ffmpeg` (and sibling `ffprobe`) from an optional user-configured path or system `PATH`.
 #[must_use]
 pub fn detect_ffmpeg(custom_path: Option<&str>) -> FfmpegStatus {
@@ -367,5 +429,35 @@ mod tests {
         for (a, b) in out.iter().zip(expected.iter()) {
             assert!((a - b).abs() < 1e-6);
         }
+    }
+}
+
+#[cfg(test)]
+mod relink_tests {
+    use super::*;
+
+    #[test]
+    fn relink_requires_an_existing_absolute_supported_regular_file() -> AppResult<()> {
+        let directory = tempfile::tempdir()?;
+        let recording = directory.path().join("recording.MP4");
+        let text = directory.path().join("notes.txt");
+        let fake_file = directory.path().join("directory.wav");
+        std::fs::write(&recording, [])?;
+        std::fs::write(&text, [])?;
+        std::fs::create_dir(&fake_file)?;
+
+        validate_relinked_media(&recording)?;
+        for path in [
+            text.as_path(),
+            fake_file.as_path(),
+            &directory.path().join("missing.mp4"),
+            Path::new("relative.mp4"),
+            Path::new("https://example.test/recording.mp4"),
+        ] {
+            assert!(validate_relinked_media(path).is_err());
+        }
+        #[cfg(windows)]
+        assert!(validate_relinked_media(Path::new(r"\\server\share\recording.mp4")).is_err());
+        Ok(())
     }
 }

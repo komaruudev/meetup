@@ -84,6 +84,14 @@ export async function renameProject(projectId: string, title: string): Promise<v
   return invoke<void>("rename_project", { projectId, title });
 }
 
+export async function relinkProjectMedia(
+  projectId: string,
+  expectedPath: string,
+  newPath: string,
+): Promise<void> {
+  return invoke<void>("relink_project_media", { projectId, expectedPath, newPath });
+}
+
 export async function deleteProject(projectId: string): Promise<void> {
   return invoke<void>("delete_project", { projectId });
 }

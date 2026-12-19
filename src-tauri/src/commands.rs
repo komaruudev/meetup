@@ -338,6 +338,23 @@ pub async fn rename_project(
 }
 
 #[tauri::command]
+pub async fn relink_project_media(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected_path: String,
+    new_path: String,
+) -> CmdResult<()> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || {
+        media::validate_relinked_media(Path::new(&new_path))?;
+        storage.relink_project_media(&project_id, &expected_path, &new_path)
+    })
+    .await
+    .map_err(|e| CommandError::new("runtime", e.to_string()))?
+    .map_err(CommandError::from)
+}
+
+#[tauri::command]
 pub async fn delete_project(state: State<'_, AppState>, project_id: String) -> CmdResult<()> {
     let storage = state.storage.clone();
     tokio::task::spawn_blocking(move || storage.delete_project(&project_id))
