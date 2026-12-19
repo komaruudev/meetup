@@ -2,8 +2,10 @@
   import { formatRelativeDate, pluralizePasses, pluralizeTerms } from "../format";
   import { findSummaryMatches, getMarkdownHeadings, getMarkdownSection, parseMarkdownBlocks, type InlineToken } from "../markdown";
   import { appStore } from "../state.svelte";
+  import type { SummaryExportFormat } from "../types";
 
   let copied = $state(false);
+  let exportingSummary = $state(false);
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
   let scrollEl = $state<HTMLDivElement | null>(null);
   let outlineOpen = $state(false);
@@ -131,6 +133,16 @@
       scrollEl.scrollTop = scrollEl.scrollHeight;
     }
   });
+
+  async function exportSavedSummary(format: SummaryExportFormat) {
+    if (!savedMarkdown || exportingSummary) return;
+    exportingSummary = true;
+    try {
+      await appStore.exportProjectSummary(format);
+    } finally {
+      exportingSummary = false;
+    }
+  }
 
   async function copySummary() {
     if (!displayMarkdown) return;
@@ -501,8 +513,10 @@
             >править саммари</button>
             <button
               type="button"
-              onclick={() => appStore.exportProjectSummary("md")}
-              class="glass-chip rounded-full px-3 py-1 text-[12px] text-[#E8EAED] cursor-pointer flex items-center gap-1.5"
+              onclick={() => exportSavedSummary("md")}
+              disabled={exportingSummary}
+              title="экспорт сохранённого саммари в Markdown"
+              class="glass-chip rounded-full px-3 py-1 text-[12px] text-[#E8EAED] cursor-pointer flex items-center gap-1.5 disabled:opacity-40"
             >
               <svg class="h-3.5 w-3.5 text-[#A8C7FA]" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
                 <path d="M8 2.5v7.5m0 0l-2.6-2.6M8 10l2.6-2.6" stroke-linecap="round" stroke-linejoin="round" />
@@ -510,6 +524,13 @@
               </svg>
               <span>экспорт .md</span>
             </button>
+            <button
+              type="button"
+              onclick={() => exportSavedSummary("txt")}
+              disabled={exportingSummary}
+              title="экспорт сохранённого саммари обычным текстом"
+              class="glass-chip rounded-full px-3 py-1 text-[12px] text-[#E8EAED] cursor-pointer disabled:opacity-40"
+            >экспорт .txt</button>
           {/if}
 
           {#if isStreamingThisProject}
