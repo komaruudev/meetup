@@ -1,12 +1,15 @@
 <script lang="ts">
   import { formatRelativeDate, pluralizePasses, pluralizeTerms } from "../format";
-  import { getMarkdownHeadings, parseMarkdownBlocks, type InlineToken } from "../markdown";
+  import { findSummaryMatches, getMarkdownHeadings, parseMarkdownBlocks, type InlineToken } from "../markdown";
   import { appStore } from "../state.svelte";
 
   let copied = $state(false);
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
   let scrollEl = $state<HTMLDivElement | null>(null);
   let outlineOpen = $state(false);
+  let searchOpen = $state(false);
+  let searchQuery = $state("");
+  let matchIndex = $state(-1);
 
   let activeProject = $derived(appStore.activeProject);
   let hasSegments = $derived((activeProject?.segments.length ?? 0) > 0);
@@ -30,18 +33,40 @@
   let savedMarkdown = $derived(isStreamingThisProject ? null : activeProject?.aiSummary?.contentMd ?? null);
   let outline = $derived(savedMarkdown ? getMarkdownHeadings(blocks) : []);
   let outlineSource = $derived(JSON.stringify([activeProject?.summary.id, savedMarkdown]));
+  let searchMatches = $derived(searchOpen && savedMarkdown ? findSummaryMatches(blocks, searchQuery) : []);
+  let activeMatch = $derived(searchMatches[matchIndex]);
 
   $effect(() => {
-    if (outlineSource) outlineOpen = false;
+    if (outlineSource) {
+      outlineOpen = false;
+      searchOpen = false;
+      searchQuery = "";
+      matchIndex = -1;
+    }
   });
 
   function navigateToHeading(index: number) {
     if (!scrollEl || !savedMarkdown) return;
     const heading = scrollEl.querySelector<HTMLElement>(`[data-summary-heading="${index}"]`);
     if (!heading) return;
-    const offset = heading.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top;
     heading.focus({ preventScroll: true });
+    scrollToSummaryBlock(heading);
+  }
+
+  function scrollToSummaryBlock(block: HTMLElement) {
+    if (!scrollEl) return;
+    const offset = block.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top;
     scrollEl.scrollTo({ top: scrollEl.scrollTop + offset - 12, behavior: "smooth" });
+  }
+
+  function stepSummaryMatch(direction: 1 | -1) {
+    if (!scrollEl || searchMatches.length === 0) return;
+    const count = searchMatches.length;
+    matchIndex = matchIndex < 0
+      ? direction === 1 ? 0 : count - 1
+      : (matchIndex + direction + count) % count;
+    const block = scrollEl.querySelector<HTMLElement>(`[data-summary-block="${searchMatches[matchIndex]}"]`);
+    if (block) scrollToSummaryBlock(block);
   }
 
   let activeModelLabel = $derived(
@@ -479,30 +504,67 @@
         </div>
       {/if}
 
+      {#if savedMarkdown}
+        <div class="mb-3 max-w-[68ch]">
+          <button
+            type="button"
+            onclick={() => { searchOpen = !searchOpen; matchIndex = -1; }}
+            aria-expanded={searchOpen}
+            aria-controls={searchOpen ? "saved-summary-search" : undefined}
+            class="glass-chip rounded-full px-3 py-1 text-[12px] text-[#A8C7FA] cursor-pointer"
+          >поиск по саммари</button>
+          {#if searchOpen}
+            <div id="saved-summary-search" role="search" aria-label="поиск по саммари" class="mt-2 flex flex-wrap items-center gap-1.5">
+              <input
+                type="search"
+                bind:value={searchQuery}
+                oninput={() => (matchIndex = -1)}
+                onkeydown={(event) => {
+                  if (event.key === "Enter" && !event.isComposing && !event.ctrlKey && !event.altKey && !event.metaKey) {
+                    event.preventDefault();
+                    stepSummaryMatch(event.shiftKey ? -1 : 1);
+                  }
+                }}
+                aria-label="текст для поиска по саммари"
+                placeholder="найти в саммари"
+                class="glass-input min-w-32 flex-1 rounded-full px-3 py-1 text-[12px]"
+              />
+              <button type="button" aria-label="предыдущее совпадение" onclick={() => stepSummaryMatch(-1)} disabled={searchMatches.length === 0} class="glass-chip rounded-full px-2 py-1 text-[12px] disabled:opacity-40">‹</button>
+              <button type="button" aria-label="следующее совпадение" onclick={() => stepSummaryMatch(1)} disabled={searchMatches.length === 0} class="glass-chip rounded-full px-2 py-1 text-[12px] disabled:opacity-40">›</button>
+              {#if searchQuery.trim()}
+                <span role="status" class="text-[11px] text-[#9AA0A6]">
+                  {searchMatches.length === 0 ? "не найдено" : matchIndex < 0 ? `найдено: ${searchMatches.length}` : `${matchIndex + 1} из ${searchMatches.length}`}
+                </span>
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {/if}
+
       <!-- Structured Markdown Blocks -->
       <article class="transcript-selectable max-w-[68ch] flex flex-col gap-3.5">
         {#each blocks as block, bIdx (bIdx)}
           {#if block.kind === "heading"}
             {#if block.level === 1 || block.level === 2}
-              <h2 data-summary-heading={bIdx} tabindex="-1" class="font-display text-[16px] font-semibold tracking-[-0.015em] text-[#F1F3F4] mt-3 first:mt-0 pb-1.5 border-b border-white/[0.07]">
+              <h2 data-summary-heading={bIdx} tabindex="-1" data-summary-block={bIdx} class:summary-match={activeMatch === bIdx} class="font-display text-[16px] font-semibold tracking-[-0.015em] text-[#F1F3F4] mt-3 first:mt-0 pb-1.5 border-b border-white/[0.07]">
                 {@render renderTokens(block.tokens)}
               </h2>
             {:else if block.level === 3}
-              <h3 data-summary-heading={bIdx} tabindex="-1" class="font-display text-[14px] font-medium text-[#A8C7FA] mt-2">
+              <h3 data-summary-heading={bIdx} tabindex="-1" data-summary-block={bIdx} class:summary-match={activeMatch === bIdx} class="font-display text-[14px] font-medium text-[#A8C7FA] mt-2">
                 {@render renderTokens(block.tokens)}
               </h3>
             {:else}
-              <h4 data-summary-heading={bIdx} tabindex="-1" class="text-[13.5px] font-medium text-[#E8EAED] mt-1">
+              <h4 data-summary-heading={bIdx} tabindex="-1" data-summary-block={bIdx} class:summary-match={activeMatch === bIdx} class="text-[13.5px] font-medium text-[#E8EAED] mt-1">
                 {@render renderTokens(block.tokens)}
               </h4>
             {/if}
           {:else if block.kind === "paragraph"}
-            <p class="text-[15px] leading-[1.7] text-[#E8EAED]/92">
+            <p data-summary-block={bIdx} class:summary-match={activeMatch === bIdx} class="text-[15px] leading-[1.7] text-[#E8EAED]/92">
               {@render renderTokens(block.tokens)}
             </p>
           {:else if block.kind === "list"}
             {#if block.ordered}
-              <ol class="flex flex-col gap-2 pl-5 list-decimal marker:text-[#9AA0A6] text-[15px] leading-[1.68] text-[#E8EAED]/92">
+              <ol data-summary-block={bIdx} class:summary-match={activeMatch === bIdx} class="flex flex-col gap-2 pl-5 list-decimal marker:text-[#9AA0A6] text-[15px] leading-[1.68] text-[#E8EAED]/92">
                 {#each block.items as item, iIdx (iIdx)}
                   <li class="pl-1">
                     {@render renderTokens(item)}
@@ -510,7 +572,7 @@
                 {/each}
               </ol>
             {:else}
-              <ul class="flex flex-col gap-2 text-[15px] leading-[1.68] text-[#E8EAED]/92">
+              <ul data-summary-block={bIdx} class:summary-match={activeMatch === bIdx} class="flex flex-col gap-2 text-[15px] leading-[1.68] text-[#E8EAED]/92">
                 {#each block.items as item, iIdx (iIdx)}
                   <li class="flex items-start gap-2.5">
                     <span class="mt-2.5 h-1.5 w-1.5 rounded-full bg-[#A8C7FA]/65 shrink-0"></span>
@@ -520,11 +582,11 @@
               </ul>
             {/if}
           {:else if block.kind === "quote"}
-            <blockquote class="border-l-2 border-[#A8C7FA]/45 pl-4 py-0.5 text-[14.5px] leading-[1.65] text-[#C8CDD4]">
+            <blockquote data-summary-block={bIdx} class:summary-match={activeMatch === bIdx} class="border-l-2 border-[#A8C7FA]/45 pl-4 py-0.5 text-[14.5px] leading-[1.65] text-[#C8CDD4]">
               {@render renderTokens(block.tokens)}
             </blockquote>
           {:else if block.kind === "code"}
-            <pre class="rounded-[12px] bg-[#090D14]/70 border border-white/[0.09] p-3.5 overflow-x-auto font-mono-tabular text-[12.5px] leading-relaxed text-[#E8EAED]"><code>{block.text}</code></pre>
+            <pre data-summary-block={bIdx} class:summary-match={activeMatch === bIdx} class="rounded-[12px] bg-[#090D14]/70 border border-white/[0.09] p-3.5 overflow-x-auto font-mono-tabular text-[12.5px] leading-relaxed text-[#E8EAED]"><code>{block.text}</code></pre>
           {:else if block.kind === "divider"}
             <hr class="border-white/[0.08] my-1" />
           {/if}
@@ -587,3 +649,10 @@
     {/if}
   </div>
 </div>
+
+<style>
+  .summary-match {
+    outline: 2px solid #A8C7FA;
+    outline-offset: 3px;
+  }
+</style>

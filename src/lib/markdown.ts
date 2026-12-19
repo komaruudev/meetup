@@ -60,11 +60,30 @@ export function parseInlineTokens(source: string): InlineToken[] {
   return tokens;
 }
 
+function renderedText(tokens: readonly InlineToken[]): string {
+  return tokens.map((token) => token.kind === "timestamp" ? token.label : token.text).join("");
+}
+
+export function findSummaryMatches(blocks: readonly MarkdownBlock[], query: string): number[] {
+  const lower = (text: string) => text.normalize().toLocaleLowerCase("ru-RU");
+  const needle = lower(query.trim());
+  if (!needle) return [];
+  const matches: number[] = [];
+  for (const [index, block] of blocks.entries()) {
+    if (
+      block.kind === "list" ? block.items.some((tokens) => lower(renderedText(tokens)).includes(needle))
+        : block.kind === "code" ? lower(block.text).includes(needle)
+        : block.kind !== "divider" && lower(renderedText(block.tokens)).includes(needle)
+    ) matches.push(index);
+  }
+  return matches;
+}
+
 export function getMarkdownHeadings(blocks: readonly MarkdownBlock[]) {
   const headings: { index: number; level: number; title: string }[] = [];
   for (const [index, block] of blocks.entries()) {
     if (block.kind !== "heading") continue;
-    const title = block.tokens.map((token) => token.kind === "timestamp" ? token.label : token.text).join("").trim();
+    const title = renderedText(block.tokens).trim();
     if (title) headings.push({ index, level: block.level, title });
   }
   return headings;

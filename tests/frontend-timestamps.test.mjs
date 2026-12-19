@@ -13,7 +13,7 @@ const vite = await createServer({
 after(() => vite.close());
 
 const { addVocabularySuggestion, formatBookmarkList, formatTimestamp, makeVocabularySuggestion, parseTimestampToMs } = await vite.ssrLoadModule("/src/lib/format.ts");
-const { getMarkdownHeadings, parseInlineTokens, parseMarkdownBlocks } = await vite.ssrLoadModule("/src/lib/markdown.ts");
+const { findSummaryMatches, getMarkdownHeadings, parseInlineTokens, parseMarkdownBlocks } = await vite.ssrLoadModule("/src/lib/markdown.ts");
 
 test("accepts player timestamps and standalone timestamps copied from a quote", () => {
   for (const [text, expected] of [
@@ -80,6 +80,16 @@ test("lists saved summary headings by block index without collapsing duplicate t
     { index: 2, level: 3, title: "Rust" },
     { index: 3, level: 1, title: "план 01:23" },
   ]);
+});
+
+test("searches visible summary text by block, not across unrelated list items", () => {
+  const markdown = "# Решение [01:23]\n\n- первый **Rust**\n- второй rust\n\n> Résumé\n\n---";
+  const blocks = parseMarkdownBlocks(markdown);
+  assert.deepEqual(findSummaryMatches(blocks, "  ruST  "), [1]);
+  assert.deepEqual(findSummaryMatches(blocks, "первый Rust второй"), []);
+  assert.deepEqual(findSummaryMatches(blocks, "RE\u0301SUME\u0301"), [2]);
+  assert.deepEqual(findSummaryMatches(blocks, "решение 01:23"), [0]);
+  assert.deepEqual(findSummaryMatches(blocks, " "), []);
 });
 
 test("keeps invalid and code-formatted timestamps as text", () => {
