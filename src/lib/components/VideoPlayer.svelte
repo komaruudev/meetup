@@ -212,6 +212,16 @@
     }
   }
 
+  function handlePlaybackKey(event: KeyboardEvent) {
+    if (
+      !mediaReady || mediaLoadFailed || event.defaultPrevented || event.isComposing ||
+      event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
+    ) return;
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    if (!event.repeat) skipSeconds(event.key === "ArrowLeft" ? -5 : 5);
+  }
+
   function skipSeconds(deltaSec: number) {
     if (!videoEl || !mediaReady) return;
     const maxSec = Number.isFinite(videoEl.duration) && videoEl.duration > 0
@@ -627,7 +637,11 @@
             <button
               type="button"
               onclick={togglePlay}
+              onkeydown={handlePlaybackKey}
               disabled={mediaLoadFailed}
+              aria-keyshortcuts="ArrowLeft ArrowRight"
+              aria-describedby="player-keyboard-help"
+              title="стрелки ← → перематывают на 5 секунд"
               aria-label={appStore.isPlaying ? "пауза" : "воспроизвести"}
               class="glass-btn-primary h-8 w-8 rounded-full flex items-center justify-center disabled:opacity-40 cursor-pointer"
             >
@@ -643,6 +657,9 @@
               {/if}
             </button>
 
+            <span id="player-keyboard-help" class="sr-only">
+              пробел или Enter включают воспроизведение или паузу, стрелки влево и вправо перематывают на 5 секунд
+            </span>
             <button
               type="button"
               onclick={() => skipSeconds(5)}
