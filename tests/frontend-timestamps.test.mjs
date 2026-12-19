@@ -13,7 +13,7 @@ const vite = await createServer({
 after(() => vite.close());
 
 const { addVocabularySuggestion, findVocabularyConflicts, formatBookmarkList, formatTimestamp, formatTranscriptQuote, formatTranscriptQuotes, makeVocabularySuggestion, parseTimestampToMs } = await vite.ssrLoadModule("/src/lib/format.ts");
-const { findSummaryMatches, getMarkdownHeadings, getMarkdownSection, parseInlineTokens, parseMarkdownBlocks } = await vite.ssrLoadModule("/src/lib/markdown.ts");
+const { findSummaryMatches, getMarkdownHeadings, getMarkdownSection, parseInlineTokens, parseMarkdownBlocks, toggleSavedSummaryTask } = await vite.ssrLoadModule("/src/lib/markdown.ts");
 
 test("accepts player timestamps and standalone timestamps copied from a quote", () => {
   for (const [text, expected] of [
@@ -129,6 +129,20 @@ test("copies the raw Markdown range of a heading, keeping nested and fenced cont
   assert.equal(getMarkdownSection(markdown, blocks, 0), null);
   const openFence = "# Секция\n```text\n# не заголовок";
   assert.equal(getMarkdownSection(openFence, parseMarkdownBlocks(openFence), 0), openFence);
+});
+
+test("toggles one saved checklist marker without touching duplicates, fences, or line endings", () => {
+  const markdown = "- [ ] проверить\r\n*\t[X]\tпроверить\r\n````md\r\n```\r\n- [ ] пример\r\n````\r\n";
+  const blocks = parseMarkdownBlocks(markdown);
+  assert.deepEqual(blocks[0].tasks, [
+    { sourceLine: 0, checked: false },
+    { sourceLine: 1, checked: true },
+  ]);
+  assert.equal(blocks[1].kind, "code");
+  assert.deepEqual(findSummaryMatches(blocks, "[x]"), []);
+  assert.equal(toggleSavedSummaryTask(markdown, { sourceLine: 1, checked: true }), markdown.replace("*\t[X]", "*\t[ ]"));
+  assert.equal(toggleSavedSummaryTask(markdown, { sourceLine: 1, checked: false }), null);
+  assert.equal(toggleSavedSummaryTask(markdown, { sourceLine: 4, checked: false }), null);
 });
 
 test("keeps invalid and code-formatted timestamps as text", () => {

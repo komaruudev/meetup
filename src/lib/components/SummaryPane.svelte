@@ -1,6 +1,6 @@
 <script lang="ts">
   import { formatRelativeDate, pluralizePasses, pluralizeTerms } from "../format";
-  import { findSummaryMatches, getMarkdownHeadings, getMarkdownSection, parseMarkdownBlocks, type InlineToken } from "../markdown";
+  import { findSummaryMatches, getMarkdownHeadings, getMarkdownSection, parseMarkdownBlocks, toggleSavedSummaryTask, type InlineToken, type SummaryTask } from "../markdown";
   import { appStore } from "../state.svelte";
   import type { SummaryExportFormat } from "../types";
 
@@ -15,6 +15,7 @@
   let summaryEditor = $state.raw<{ projectId: string; expected: string } | null>(null);
   let summaryDraft = $state("");
   let savingSummaryEdit = $state(false);
+  let savingTask = $state(false);
 
   let activeProject = $derived(appStore.activeProject);
   let hasSegments = $derived((activeProject?.segments.length ?? 0) > 0);
@@ -31,7 +32,7 @@
     return activeProject?.aiSummary?.contentMd ?? "";
   });
 
-  let blocks = $derived(displayMarkdown ? parseMarkdownBlocks(displayMarkdown) : []);
+  let blocks = $derived(activeProject?.summary.id && displayMarkdown ? parseMarkdownBlocks(displayMarkdown) : []);
   let summaryError = $derived(
     appStore.summaryFailure?.projectId === activeProject?.summary.id ? appStore.summaryFailure?.message : undefined,
   );
@@ -46,9 +47,24 @@
 
   function startSummaryEdit() {
     const id = activeProject?.summary.id;
-    if (!id || !savedMarkdown || savingSummaryEdit) return;
+    if (!id || !savedMarkdown || savingSummaryEdit || savingTask) return;
     summaryDraft = savedMarkdown;
     summaryEditor = { projectId: id, expected: savedMarkdown };
+  }
+
+  async function changeSummaryTask(task: SummaryTask) {
+    const id = activeProject?.summary.id;
+    const source = savedMarkdown;
+    if (!id || !source || editingSavedSummary || savingSummaryEdit || savingTask) return;
+    if (!blocks.some((block) => block.kind === "list" && block.tasks?.includes(task))) return;
+    const updated = toggleSavedSummaryTask(source, task);
+    if (!updated) return;
+    savingTask = true;
+    try {
+      await appStore.editSavedSummary(id, source, updated);
+    } finally {
+      savingTask = false;
+    }
   }
 
   async function saveSummaryEdit(event: SubmitEvent) {
@@ -122,7 +138,7 @@
   );
 
   let canRunPasses = $derived(hasSegments && !appStore.pipeline.active);
-  let canSummarize = $derived(hasSegments && !appStore.summaryStreaming && !editingSavedSummary && !savingSummaryEdit);
+  let canSummarize = $derived(hasSegments && !appStore.summaryStreaming && !editingSavedSummary && !savingSummaryEdit && !savingTask);
 
   // Gently keep viewport pinned near bottom while streaming tokens if user hasn't scrolled far up
   $effect(() => {
@@ -508,7 +524,7 @@
             <button
               type="button"
               onclick={startSummaryEdit}
-              disabled={editingSavedSummary || savingSummaryEdit}
+              disabled={editingSavedSummary || savingSummaryEdit || savingTask}
               class="glass-chip rounded-full px-3 py-1 text-[12px] text-[#E8EAED] cursor-pointer disabled:opacity-40"
             >править саммари</button>
             <button
@@ -668,9 +684,23 @@
             {:else}
               <ul data-summary-block={bIdx} class:summary-match={activeMatch === bIdx} class="flex flex-col gap-2 text-[15px] leading-[1.68] text-[#E8EAED]/92">
                 {#each block.items as item, iIdx (iIdx)}
+                  {@const task = block.tasks?.[iIdx]}
                   <li class="flex items-start gap-2.5">
-                    <span class="mt-2.5 h-1.5 w-1.5 rounded-full bg-[#A8C7FA]/65 shrink-0"></span>
-                    <span class="flex-1">{@render renderTokens(item)}</span>
+                    {#if task}
+                      <button
+                        type="button"
+                        role="checkbox"
+                        aria-checked={task.checked}
+                        aria-labelledby={`summary-task-${task.sourceLine}`}
+                        onclick={() => changeSummaryTask(task)}
+                        disabled={!savedMarkdown || editingSavedSummary || savingTask || savingSummaryEdit}
+                        class="mt-1 flex h-4 w-4 shrink-0 items-center justify-center rounded border border-[#A8C7FA]/55 text-[11px] text-[#A8C7FA] hover:bg-[#A8C7FA]/15 disabled:opacity-50 cursor-pointer"
+                      >{task.checked ? "✓" : ""}</button>
+                      <span id={`summary-task-${task.sourceLine}`} class="flex-1">{@render renderTokens(item)}</span>
+                    {:else}
+                      <span class="mt-2.5 h-1.5 w-1.5 rounded-full bg-[#A8C7FA]/65 shrink-0"></span>
+                      <span class="flex-1">{@render renderTokens(item)}</span>
+                    {/if}
                   </li>
                 {/each}
               </ul>

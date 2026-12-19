@@ -7,10 +7,12 @@ export type InlineToken =
   | { kind: "code"; text: string }
   | { kind: "timestamp"; label: string; ms: number };
 
+export type SummaryTask = { sourceLine: number; checked: boolean };
+
 export type MarkdownBlock =
   | { kind: "heading"; level: 1 | 2 | 3 | 4; sourceLine: number; tokens: InlineToken[] }
   | { kind: "paragraph"; tokens: InlineToken[] }
-  | { kind: "list"; ordered: boolean; items: InlineToken[][] }
+  | { kind: "list"; ordered: boolean; items: InlineToken[][]; tasks?: (SummaryTask | null)[] }
   | { kind: "quote"; tokens: InlineToken[] }
   | { kind: "code"; lang: string; text: string }
   | { kind: "divider" };
@@ -107,6 +109,27 @@ export function getMarkdownSection(
   return markdown.replace(/\r\n/g, "\n").split("\n").slice(heading.sourceLine, endLine).join("\n");
 }
 
+function taskMarker(line: string): RegExpExecArray | null {
+  return /^(\s*[-*]\s+\[)([ xX])(\]\s+)(\S.*)$/.exec(line);
+}
+
+export function toggleSavedSummaryTask(markdown: string, task: SummaryTask): string | null {
+  // A stale line number must not turn a literal checkbox inside a code block into a task.
+  const current = parseMarkdownBlocks(markdown).some((block) =>
+    block.kind === "list" && block.tasks?.some(
+      (candidate) => candidate?.sourceLine === task.sourceLine && candidate.checked === task.checked,
+    ),
+  );
+  if (!current) return null;
+  const lines = markdown.split(/(\r?\n)/);
+  const index = task.sourceLine * 2;
+  const marker = taskMarker(lines[index]);
+  if (!marker) return null;
+  const offset = marker[1].length;
+  lines[index] = lines[index].slice(0, offset) + (task.checked ? " " : "x") + lines[index].slice(offset + 1);
+  return lines.join("");
+}
+
 /**
  * Streaming-safe Markdown block parser for Russian AI meeting summaries.
  */
@@ -124,16 +147,21 @@ export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
       continue;
     }
 
-    // Fenced code block
-    if (trimmed.startsWith("```")) {
-      const lang = trimmed.slice(3).trim();
+    // A code fence ends only at an equal-or-longer closing marker on its own line.
+    const fence = /^`{3,}/.exec(trimmed)?.[0];
+    if (fence) {
+      const lang = trimmed.slice(fence.length).trim();
       const codeLines: string[] = [];
       i += 1;
-      while (i < lines.length && !lines[i].trim().startsWith("```")) {
+      while (i < lines.length) {
+        const candidate = lines[i].trim();
+        if (candidate.startsWith(fence) && /^`+$/.test(candidate)) {
+          i += 1;
+          break;
+        }
         codeLines.push(lines[i]);
         i += 1;
       }
-      if (i < lines.length) i += 1;
       blocks.push({ kind: "code", lang, text: codeLines.join("\n") });
       continue;
     }
@@ -176,14 +204,17 @@ export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
     // Unordered list
     if (/^[-*•]\s+/.test(trimmed)) {
       const items: InlineToken[][] = [];
+      const tasks: (SummaryTask | null)[] = [];
       while (i < lines.length) {
         const cur = lines[i].trim();
         const itemMatch = /^[-*•]\s+(.+)$/.exec(cur);
         if (!itemMatch) break;
-        items.push(parseInlineTokens(itemMatch[1].trim()));
+        const marker = taskMarker(lines[i]);
+        tasks.push(marker ? { sourceLine: i, checked: marker[2].toLowerCase() === "x" } : null);
+        items.push(parseInlineTokens((marker?.[4] ?? itemMatch[1]).trim()));
         i += 1;
       }
-      blocks.push({ kind: "list", ordered: false, items });
+      blocks.push({ kind: "list", ordered: false, items, ...(tasks.some(Boolean) ? { tasks } : {}) });
       continue;
     }
 
