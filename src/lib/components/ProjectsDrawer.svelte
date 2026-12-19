@@ -4,29 +4,39 @@
   import { appStore } from "../state.svelte";
   import type { SearchHit } from "../types";
 
+  type SearchResult =
+    | { query: string; status: "success"; hits: SearchHit[] }
+    | { query: string; status: "error" };
+
   let query = $state("");
-  let hits = $state<SearchHit[]>([]);
-  let searching = $state(false);
-  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let normalizedQuery = $derived(query.trim());
+  let result = $state.raw<SearchResult | null>(null);
+  let currentResult = $derived(result?.query === normalizedQuery ? result : null);
 
   $effect(() => {
-    const q = query.trim();
-    if (debounceTimer) clearTimeout(debounceTimer);
-    if (!q) {
-      hits = [];
-      searching = false;
-      return;
-    }
-    searching = true;
-    debounceTimer = setTimeout(async () => {
+    const q = normalizedQuery;
+    const open = appStore.projectsOpen;
+    result = null;
+    if (!open || !q) return;
+
+    let active = true;
+    const isCurrent = () =>
+      active && appStore.projectsOpen && normalizedQuery === q;
+
+    const timer = setTimeout(async () => {
+      if (!isCurrent()) return;
       try {
-        hits = await searchTranscripts(q);
+        const hits = await searchTranscripts(q);
+        if (isCurrent()) result = { query: q, status: "success", hits };
       } catch {
-        hits = [];
-      } finally {
-        searching = false;
+        if (isCurrent()) result = { query: q, status: "error" };
       }
     }, 180);
+
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
   });
 </script>
 
@@ -98,11 +108,17 @@
     </div>
 
     <div class="flex-1 overflow-y-auto px-3 py-3 flex flex-col gap-1.5">
-      {#if query.trim().length > 0}
+      {#if normalizedQuery.length > 0}
         <div class="px-2 pb-1 text-[11px] text-[#9AA0A6]">
-          {searching ? "ищем" : `найдено фрагментов: ${hits.length}`}
+          {#if !currentResult}
+            ищем
+          {:else if currentResult.status === "error"}
+            не удалось выполнить поиск
+          {:else}
+            найдено фрагментов: {currentResult.hits.length}
+          {/if}
         </div>
-        {#each hits as hit (hit.segmentId)}
+        {#each currentResult?.status === "success" ? currentResult.hits : [] as hit (hit.segmentId)}
           <button
             type="button"
             onclick={() => appStore.openProject(hit.projectId, hit.startMs)}
