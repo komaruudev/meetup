@@ -91,6 +91,7 @@ export class MeetupStore {
   models = $state<ScannedModel[]>([]);
   catalog = $state<CatalogModel[]>([]);
   projects = $state<ProjectSummary[]>([]);
+  projectTitlesSaving = $state.raw<Set<string>>(new Set());
   vocabProfiles = $state<VocabProfile[]>([]);
 
   // Active workspace project
@@ -366,7 +367,8 @@ export class MeetupStore {
 
   async updateProjectTitle(projectId: string, title: string): Promise<void> {
     const trimmed = title.trim();
-    if (!trimmed) return;
+    if (!trimmed || this.activeProject?.summary.id !== projectId || this.projectTitlesSaving.has(projectId)) return;
+    this.projectTitlesSaving = new Set(this.projectTitlesSaving).add(projectId);
     try {
       await api.renameProject(projectId, trimmed);
       if (this.activeProject?.summary.id === projectId) {
@@ -376,7 +378,11 @@ export class MeetupStore {
         p.id === projectId ? { ...p, title: trimmed } : p,
       );
     } catch (err) {
-      this.showToast(api.extractErrorMessage(err), "error");
+      if (this.activeProject?.summary.id === projectId) this.showToast(api.extractErrorMessage(err), "error");
+    } finally {
+      const remaining = new Set(this.projectTitlesSaving);
+      remaining.delete(projectId);
+      this.projectTitlesSaving = remaining;
     }
   }
 

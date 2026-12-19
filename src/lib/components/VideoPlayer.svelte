@@ -32,8 +32,11 @@
     Number.isFinite(appStore.durationMs) && appStore.durationMs > 0,
   );
 
-  let editingTitle = $state(false);
+  let titleEditor = $state.raw<{ projectId: string } | null>(null);
   let titleDraft = $state("");
+  let titleInput = $state<HTMLInputElement | null>(null);
+  let editingTitle = $derived(titleEditor !== null && titleEditor.projectId === appStore.activeProject?.summary.id);
+  let savingTitle = $derived(appStore.projectTitlesSaving.has(appStore.activeProject?.summary.id ?? ""));
 
   // Inline speaker rename directly from the left speaker strip
   let speakerRename = $state.raw<{ projectId: string; speakerId: number } | null>(null);
@@ -387,18 +390,30 @@
     if (!muted && volume === 0) volume = 0.8;
   }
 
-  function startEditTitle() {
-    if (!appStore.activeProject) return;
-    titleDraft = appStore.activeProject.summary.title;
-    editingTitle = true;
+  $effect.pre(() => {
+    if (titleEditor && !editingTitle) titleEditor = null;
+  });
+
+  async function startEditTitle() {
+    const project = appStore.activeProject?.summary;
+    if (!project || savingTitle) return;
+    const editor = { projectId: project.id };
+    titleDraft = project.title;
+    titleEditor = editor;
+    await tick();
+    if (titleEditor === editor && editingTitle) {
+      titleInput?.focus();
+      titleInput?.select();
+    }
   }
 
   async function commitTitle() {
-    editingTitle = false;
-    if (!appStore.activeProject) return;
-    if (titleDraft.trim() && titleDraft.trim() !== appStore.activeProject.summary.title) {
-      await appStore.updateProjectTitle(appStore.activeProject.summary.id, titleDraft);
-    }
+    const editor = titleEditor;
+    titleEditor = null;
+    const project = appStore.activeProject?.summary;
+    const title = titleDraft.trim();
+    if (!editor || !project || project.id !== editor.projectId || !title || title === project.title) return;
+    await appStore.updateProjectTitle(editor.projectId, title);
   }
 
   function startRenameSpeaker(speakerId: number) {
@@ -744,11 +759,20 @@
           {#if editingTitle}
             <input
               type="text"
+              bind:this={titleInput}
               bind:value={titleDraft}
+              aria-label="название проекта"
               onblur={commitTitle}
               onkeydown={(e) => {
-                if (e.key === "Enter") void commitTitle();
-                if (e.key === "Escape") editingTitle = false;
+                if (e.isComposing) return;
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void commitTitle();
+                }
+                if (e.key === "Escape") {
+                  e.stopPropagation();
+                  titleEditor = null;
+                }
               }}
               class="glass-input w-full rounded-[12px] px-3 py-1.5 text-[14px]"
             />
@@ -756,6 +780,7 @@
             <button
               type="button"
               onclick={startEditTitle}
+              disabled={savingTitle}
               title="переименовать митап"
               class="group text-left text-[15px] font-medium text-[#E8EAED] hover:text-[#A8C7FA] calm-transition flex items-center gap-2 max-w-full cursor-pointer"
             >
