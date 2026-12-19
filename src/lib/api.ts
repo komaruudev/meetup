@@ -85,6 +85,18 @@ export async function deleteProject(projectId: string): Promise<void> {
   return invoke<void>("delete_project", { projectId });
 }
 
+export async function listProjectBookmarks(projectId: string): Promise<number[]> {
+  return invoke<number[]>("list_project_bookmarks", { projectId });
+}
+
+export async function setProjectBookmark(
+  projectId: string,
+  positionMs: number,
+  bookmarked: boolean,
+): Promise<number[]> {
+  return invoke<number[]>("set_project_bookmark", { projectId, positionMs, bookmarked });
+}
+
 export async function renameSpeaker(
   projectId: string,
   speakerId: number,

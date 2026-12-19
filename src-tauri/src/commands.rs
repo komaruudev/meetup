@@ -344,6 +344,34 @@ pub async fn delete_project(state: State<'_, AppState>, project_id: String) -> C
 }
 
 #[tauri::command]
+pub async fn list_project_bookmarks(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> CmdResult<Vec<i64>> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || storage.list_project_bookmarks(&project_id))
+        .await
+        .map_err(|e| CommandError::new("runtime", e.to_string()))?
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn set_project_bookmark(
+    state: State<'_, AppState>,
+    project_id: String,
+    position_ms: i64,
+    bookmarked: bool,
+) -> CmdResult<Vec<i64>> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || {
+        storage.set_project_bookmark(&project_id, position_ms, bookmarked)
+    })
+    .await
+    .map_err(|e| CommandError::new("runtime", e.to_string()))?
+    .map_err(CommandError::from)
+}
+
+#[tauri::command]
 pub async fn rename_speaker(
     state: State<'_, AppState>,
     project_id: String,

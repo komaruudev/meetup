@@ -1,6 +1,7 @@
 <script lang="ts">
   import { formatTimestamp, pluralizePasses, speakerTheme } from "../format";
   import { appStore } from "../state.svelte";
+  import BookmarksBar from "./BookmarksBar.svelte";
   import ExportMenu from "./ExportMenu.svelte";
   import SummaryPane from "./SummaryPane.svelte";
 
@@ -353,6 +354,12 @@
           {/if}
         </div>
       </div>
+    {/if}
+
+    {#if appStore.activeProject}
+      {#key appStore.activeProject.summary.id}
+        <BookmarksBar projectId={appStore.activeProject.summary.id} />
+      {/key}
     {/if}
 
     <!-- Inline speaker rename floating bar when renaming a speaker -->

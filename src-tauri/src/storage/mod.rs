@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::ai::{AiSettings, ProjectSummaryRecord};
 use crate::diarization::{DialogueSegment, TimedWord};
-use crate::error::AppResult;
+use crate::error::{AppResult, MeetupError};
 use crate::hardware::DevicePreference;
 use crate::vocabulary::{default_profiles, VocabEntry, VocabProfile};
 
@@ -186,6 +186,13 @@ impl Storage {
                 device_label TEXT,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS project_bookmarks (
+                project_id TEXT NOT NULL,
+                position_ms INTEGER NOT NULL CHECK (position_ms >= 0),
+                PRIMARY KEY (project_id, position_ms),
+                FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
             );
 
             CREATE TABLE IF NOT EXISTS speakers (
@@ -725,6 +732,57 @@ impl Storage {
         Ok(())
     }
 
+    fn read_project_bookmarks(conn: &Connection, project_id: &str) -> AppResult<Vec<i64>> {
+        let mut statement = conn.prepare(
+            "SELECT position_ms FROM project_bookmarks WHERE project_id = ?1 ORDER BY position_ms",
+        )?;
+        let rows = statement.query_map(params![project_id], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// List saved positions in chronological order.
+    ///
+    /// # Errors
+    /// Returns an error if the database cannot read the positions.
+    pub fn list_project_bookmarks(&self, project_id: &str) -> AppResult<Vec<i64>> {
+        Self::read_project_bookmarks(&self.connect()?, project_id)
+    }
+
+    /// Idempotently set whether a position is bookmarked and return the updated list.
+    ///
+    /// # Errors
+    /// Returns an error if the position is negative or the database transaction fails.
+    pub fn set_project_bookmark(
+        &self,
+        project_id: &str,
+        position_ms: i64,
+        bookmarked: bool,
+    ) -> AppResult<Vec<i64>> {
+        if position_ms < 0 {
+            return Err(MeetupError::InvalidInput(
+                "таймкод закладки не может быть отрицательным".to_string(),
+            ));
+        }
+
+        let mut conn = self.connect()?;
+        let transaction = conn.transaction()?;
+        if bookmarked {
+            transaction.execute(
+                "INSERT INTO project_bookmarks (project_id, position_ms) VALUES (?1, ?2)
+                 ON CONFLICT (project_id, position_ms) DO NOTHING",
+                params![project_id, position_ms],
+            )?;
+        } else {
+            transaction.execute(
+                "DELETE FROM project_bookmarks WHERE project_id = ?1 AND position_ms = ?2",
+                params![project_id, position_ms],
+            )?;
+        }
+        let bookmarks = Self::read_project_bookmarks(&transaction, project_id)?;
+        transaction.commit()?;
+        Ok(bookmarks)
+    }
+
     /// Full-text search across all stored meetup transcripts using SQLite FTS5.
     ///
     /// # Errors
@@ -1087,6 +1145,50 @@ fn sanitize_fts_query(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_bookmarks_persist_and_follow_project_lifecycle() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("meetup.db");
+        let models_dir = dir.path().join("models");
+        let storage = Storage::open(&db_path, &models_dir)?;
+        let first = storage.create_project("first", "first.mp4", 30_000, None, None, None)?;
+        let second = storage.create_project("second", "second.mp4", 30_000, None, None, None)?;
+
+        assert_eq!(storage.list_project_bookmarks(&first.id)?, [] as [i64; 0]);
+        assert_eq!(
+            storage.set_project_bookmark(&first.id, 12_345, true)?,
+            [12_345]
+        );
+        assert_eq!(
+            storage.set_project_bookmark(&first.id, 1_000, true)?,
+            [1_000, 12_345]
+        );
+        assert_eq!(
+            storage.set_project_bookmark(&first.id, 12_345, true)?,
+            [1_000, 12_345]
+        );
+        assert_eq!(
+            storage.set_project_bookmark(&second.id, 12_345, true)?,
+            [12_345]
+        );
+        assert!(matches!(
+            storage.set_project_bookmark(&first.id, -1, true),
+            Err(MeetupError::InvalidInput(_))
+        ));
+        assert!(storage.set_project_bookmark("missing", 0, true).is_err());
+
+        let reopened = Storage::open(&db_path, &models_dir)?;
+        assert_eq!(reopened.list_project_bookmarks(&first.id)?, [1_000, 12_345]);
+        assert_eq!(
+            reopened.set_project_bookmark(&first.id, 1_000, false)?,
+            [12_345]
+        );
+        reopened.delete_project(&first.id)?;
+        assert_eq!(reopened.list_project_bookmarks(&first.id)?, [] as [i64; 0]);
+        assert_eq!(reopened.list_project_bookmarks(&second.id)?, [12_345]);
+        Ok(())
+    }
 
     #[test]
     fn sqlite_storage_persists_projects_speakers_and_fts5_search(
