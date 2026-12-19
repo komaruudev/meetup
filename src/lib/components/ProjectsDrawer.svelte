@@ -1,6 +1,7 @@
 <script lang="ts">
   import { listProjectPins, searchTranscripts, setProjectPin } from "../api";
   import { formatRelativeDate, formatTimestamp } from "../format";
+  import { sortProjectRows, type ProjectOrder } from "../project-order";
   import { appStore } from "../state.svelte";
   import type { SearchHit } from "../types";
 
@@ -11,6 +12,7 @@
   let query = $state("");
   let searchScope = $state<"transcripts" | "titles">("transcripts");
   let summaryFilter = $state<"all" | "ready" | "missing">("all");
+  let projectOrder = $state<ProjectOrder>("recent");
   let normalizedQuery = $derived(query.trim());
   let searchingTranscripts = $derived(searchScope === "transcripts");
   let pinnedIds = $state.raw<Set<string>>(new Set());
@@ -25,11 +27,7 @@
         return !needle || project.title.normalize().toLocaleLowerCase("ru-RU").includes(needle);
       })
       : appStore.projects;
-    if (pinnedIds.size === 0) return projects;
-    return [
-      ...projects.filter((project) => pinnedIds.has(project.id)),
-      ...projects.filter((project) => !pinnedIds.has(project.id)),
-    ];
+    return sortProjectRows(projects, pinnedIds, projectOrder);
   });
 
   $effect(() => {
@@ -213,7 +211,7 @@
     </div>
 
     {#if appStore.projects.length > 0 && !(searchingTranscripts && normalizedQuery)}
-      <div class="flex items-center justify-between gap-2 border-b border-white/[0.06] px-4 py-2">
+      <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-white/[0.06] px-4 py-2">
         <label for="project-summary-filter" class="text-[11px] text-[#9AA0A6]">саммари</label>
         <select
           id="project-summary-filter"
@@ -223,6 +221,17 @@
           <option value="all">все проекты</option>
           <option value="ready">с саммари</option>
           <option value="missing">без саммари</option>
+        </select>
+        <label for="project-order" class="text-[11px] text-[#9AA0A6]">порядок</label>
+        <select
+          id="project-order"
+          bind:value={projectOrder}
+          class="glass-input rounded-full px-2.5 py-1 text-[12px] cursor-pointer"
+        >
+          <option value="recent">недавние</option>
+          <option value="title">по названию</option>
+          <option value="shortest">сначала короткие</option>
+          <option value="longest">сначала длинные</option>
         </select>
       </div>
     {/if}
