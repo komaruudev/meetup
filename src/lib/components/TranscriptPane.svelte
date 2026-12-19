@@ -54,6 +54,9 @@
       : null,
   );
   let normalizedSearch = $derived(appStore.searchQuery.trim().toLowerCase());
+  let searchSelection = $state.raw<{ scope: string; segmentId: string } | null>(null);
+  let searchScope = $derived(JSON.stringify([projectId, normalizedSearch, selectedSpeakerId]));
+  let manualScrollRequest = 0;
   let overviewProject = $state<string | null>(null);
   let showingOverview = $derived(overviewProject !== null && overviewProject === projectId);
   let speakerCoverage = $derived(showingOverview ? estimateSpeakerCoverage(segments) : []);
@@ -87,6 +90,12 @@
       ).toLowerCase();
       return spkName.includes(q);
     });
+  });
+
+  let searchIndex = $derived.by(() => {
+    const selected = searchSelection;
+    if (!selected || !normalizedSearch || selected.scope !== searchScope) return -1;
+    return filteredSegments.findIndex((segment) => segment.id === selected.segmentId);
   });
 
   // Active segment index for current video playhead
@@ -127,9 +136,11 @@
   let lastAutoScrolledIdx = -1;
   let previousFilter = "";
   $effect.pre(() => {
-    const nextFilter = JSON.stringify([projectId, normalizedSearch, selectedSpeakerId]);
+    const nextFilter = searchScope;
     if (previousFilter === nextFilter) return;
     previousFilter = nextFilter;
+    searchSelection = null;
+    manualScrollRequest += 1;
     lastAutoScrolledIdx = -1;
     scrollTop = 0;
     if (scrollEl) scrollEl.scrollTop = 0;
@@ -163,11 +174,11 @@
     return Math.max(0, index * ESTIMATED_TRANSCRIPT_ROW_HEIGHT - viewportHeight / 3);
   }
 
-  async function scrollToCurrentSegment() {
+  async function revealSegment(index: number) {
     const container = scrollEl;
-    const index = activeIndex;
     const segment = filteredSegments[index];
-    const project = projectId;
+    const scope = searchScope;
+    const request = ++manualScrollRequest;
     if (!container || !segment || index < 0) return;
 
     if (scrollToVisibleSegment(container, index) || !useVirtualization) return;
@@ -175,9 +186,20 @@
     scrollTop = container.scrollTop;
     await tick();
 
-    if (container === scrollEl && project === projectId && filteredSegments[index]?.id === segment.id) {
+    if (request === manualScrollRequest && container === scrollEl &&
+        scope === searchScope && filteredSegments[index]?.id === segment.id) {
       scrollToVisibleSegment(container, index);
     }
+  }
+
+  function stepTranscriptMatch(direction: 1 | -1) {
+    const count = filteredSegments.length;
+    if (!normalizedSearch || count === 0) return;
+    const index = searchIndex < 0
+      ? direction === 1 ? 0 : count - 1
+      : (searchIndex + direction + count) % count;
+    searchSelection = { scope: searchScope, segmentId: filteredSegments[index].id };
+    void revealSegment(index);
   }
 
   function handleScroll(ev: Event) {
@@ -382,6 +404,13 @@
           <input
             type="text"
             bind:value={appStore.searchQuery}
+            aria-label="поиск по расшифровке"
+            onkeydown={(event) => {
+              if (event.key === "Enter" && !event.isComposing && !event.altKey && !event.ctrlKey && !event.metaKey) {
+                event.preventDefault();
+                stepTranscriptMatch(event.shiftKey ? -1 : 1);
+              }
+            }}
             placeholder="поиск по расшифровке"
             class="glass-input w-full rounded-full pl-8 pr-7 py-1.5 text-[12.5px] placeholder:text-[#9AA0A6]/70"
           />
@@ -425,7 +454,7 @@
 
         <button
           type="button"
-          onclick={scrollToCurrentSegment}
+          onclick={() => revealSegment(activeIndex)}
           disabled={activeIndex < 0}
           title={activeIndex >= 0 ? "показать реплику на текущем таймкоде" : "на этом таймкоде нет видимой реплики"}
           class="glass-chip rounded-full px-3 py-1.5 text-[12px] whitespace-nowrap cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
@@ -687,6 +716,18 @@
       </div>
     {/if}
 
+    {#if normalizedSearch}
+      <div role="group" aria-label="совпадения в расшифровке" class="shrink-0 flex items-center justify-between gap-2 border-b border-white/[0.07] px-4 py-1.5">
+        <span role="status" class="text-[11px] text-[#9AA0A6]">
+          {filteredSegments.length === 0 ? "не найдено" : searchIndex < 0 ? `найдено: ${filteredSegments.length}` : `${searchIndex + 1} из ${filteredSegments.length}`}
+        </span>
+        <div class="flex items-center gap-1">
+          <button type="button" aria-label="предыдущее совпадение" onclick={() => stepTranscriptMatch(-1)} disabled={filteredSegments.length === 0} class="glass-chip rounded-full px-2 py-0.5 text-[12px] disabled:opacity-40">‹</button>
+          <button type="button" aria-label="следующее совпадение" onclick={() => stepTranscriptMatch(1)} disabled={filteredSegments.length === 0} class="glass-chip rounded-full px-2 py-0.5 text-[12px] disabled:opacity-40">›</button>
+        </div>
+      </div>
+    {/if}
+
     <!-- Virtualized dialogue stream with generous bottom padding so StatusPill never overlaps the last row -->
     <div
       bind:this={scrollEl}
@@ -720,6 +761,7 @@
             {@const theme = speakerTheme(seg.speakerId)}
             <article
               data-seg-idx={globalIdx}
+              class:transcript-search-hit={searchIndex === globalIdx}
               class={`relative rounded-[18px] px-4 py-3.5 border calm-transition ${
                 isActive
                   ? "bg-[#A8C7FA]/[0.085] border-[#A8C7FA]/30 shadow-[inset_0_1px_0_rgba(255,255,255,0.1)]"
@@ -827,3 +869,10 @@
     </div>
   {/if}
 </section>
+
+<style>
+  .transcript-search-hit {
+    outline: 2px solid #FDD663;
+    outline-offset: -2px;
+  }
+</style>
