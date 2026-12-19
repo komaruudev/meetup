@@ -369,6 +369,44 @@ fn speaker_label<'a>(speaker_id: i32, map: &'a HashMap<i32, &'a str>) -> std::bo
     }
 }
 
+fn write_caption_fragment(out: &mut String, text: &str, webvtt: bool) {
+    if !webvtt {
+        out.push_str(text);
+        return;
+    }
+    for character in text.chars() {
+        match character {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(character),
+        }
+    }
+}
+
+fn write_caption_label(out: &mut String, label: &str, webvtt: bool) {
+    for (index, word) in label.split_whitespace().enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        write_caption_fragment(out, word, webvtt);
+    }
+}
+
+fn write_caption_lines(out: &mut String, text: &str, webvtt: bool) {
+    // A blank line is a cue separator, not part of an SRT or WebVTT cue.
+    for (index, line) in text
+        .split(['\r', '\n'])
+        .filter(|line| !line.trim().is_empty())
+        .enumerate()
+    {
+        if index > 0 {
+            out.push('\n');
+        }
+        write_caption_fragment(out, line, webvtt);
+    }
+}
+
 fn render_srt(segments: &[DialogueSegment], speakers: &HashMap<i32, &str>) -> String {
     let mut out = String::with_capacity(segments.len() * 96);
     for (idx, seg) in segments.iter().enumerate() {
@@ -376,15 +414,17 @@ fn render_srt(segments: &[DialogueSegment], speakers: &HashMap<i32, &str>) -> St
             out.push('\n');
         }
         let label = speaker_label(seg.speaker_id, speakers);
-        let _ = writeln!(
+        let _ = write!(
             out,
-            "{}\n{} --> {}\n[{}] {}",
+            "{}\n{} --> {}\n[",
             idx + 1,
             format_timestamp(seg.start_ms, ','),
             format_timestamp(seg.end_ms, ','),
-            label,
-            seg.text
         );
+        write_caption_label(&mut out, &label, false);
+        out.push_str("] ");
+        write_caption_lines(&mut out, &seg.text, false);
+        out.push('\n');
     }
     out
 }
@@ -397,14 +437,16 @@ fn render_vtt(segments: &[DialogueSegment], speakers: &HashMap<i32, &str>) -> St
             out.push('\n');
         }
         let label = speaker_label(seg.speaker_id, speakers);
-        let _ = writeln!(
+        let _ = write!(
             out,
-            "{} --> {}\n<v {}>{}</v>",
+            "{} --> {}\n<v ",
             format_timestamp(seg.start_ms, '.'),
             format_timestamp(seg.end_ms, '.'),
-            label,
-            seg.text
         );
+        write_caption_label(&mut out, &label, true);
+        out.push('>');
+        write_caption_lines(&mut out, &seg.text, true);
+        out.push_str("</v>\n");
     }
     out
 }
@@ -523,6 +565,33 @@ mod tests {
 
         let json = export_project(&detail, ExportFormat::Json)?;
         assert!(json.contains("Kubernetes"));
+        Ok(())
+    }
+
+    #[test]
+    fn multiline_subtitles_keep_caption_boundaries_and_literal_webvtt_text() -> AppResult<()> {
+        let mut detail = sample_detail();
+        detail.speakers[0].display_name = "Аня\r\n & <коллега>".to_string();
+        detail.segments[0].text = "first <line>\r\n\r\nsecond & line\n \nthird".to_string();
+        detail.segments.push(DialogueSegment {
+            id: "s2".to_string(),
+            speaker_id: 1,
+            start_ms: 5000,
+            end_ms: 6000,
+            text: "following cue".to_string(),
+            words: Vec::new(),
+        });
+
+        let vtt = export_project(&detail, ExportFormat::Vtt)?;
+        assert!(vtt.contains(
+            "<v Аня &amp; &lt;коллега&gt;>first &lt;line&gt;\nsecond &amp; line\nthird</v>"
+        ));
+        assert!(vtt.contains("\n\n00:00:05.000 --> 00:00:06.000\n"));
+        assert!(vtt.ends_with("following cue</v>\n"));
+        let srt = export_project(&detail, ExportFormat::Srt)?;
+        assert!(srt.contains("[Аня & <коллега>] first <line>\nsecond & line\nthird\n\n2\n"));
+        let txt = export_project(&detail, ExportFormat::Txt)?;
+        assert!(txt.contains("first <line>\r\n\r\nsecond & line"));
         Ok(())
     }
 
