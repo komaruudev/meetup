@@ -47,7 +47,7 @@
   // Timeline hover preview state
   let hoverRatio = $state<number | null>(null);
 
-  const speeds = [1, 1.25, 1.5, 2];
+  const speeds = [0.75, 1, 1.25, 1.5, 2];
   const waveHeights = [26, 44, 62, 38, 78, 52, 88, 64, 96, 58, 80, 42, 66, 36, 50, 30, 46];
 
   let mediaSrc = $derived(
@@ -216,11 +216,6 @@
       : effectiveDurationMs / 1000;
     const next = Math.max(0, Math.min(maxSec, videoEl.currentTime + deltaSec));
     appStore.requestSeek(Math.round(next * 1000));
-  }
-
-  function cycleSpeed() {
-    const idx = speeds.indexOf(appStore.playbackRate);
-    appStore.playbackRate = speeds[(idx + 1) % speeds.length];
   }
 
   function handleTimelineClick(ev: MouseEvent) {
@@ -660,14 +655,15 @@
           </div>
 
           <div class="flex items-center gap-1.5">
-            <button
-              type="button"
-              onclick={cycleSpeed}
-              title="скорость воспроизведения"
-              class="font-mono-tabular text-[11px] rounded-full px-2.5 py-1 bg-white/[0.06] border border-white/[0.08] hover:bg-white/[0.11] text-[#E8EAED] calm-transition cursor-pointer"
+            <select
+              bind:value={appStore.playbackRate}
+              aria-label="скорость воспроизведения"
+              class="font-mono-tabular text-[11px] rounded-full px-2 py-1 bg-white/[0.06] border border-white/[0.08] hover:bg-white/[0.11] text-[#E8EAED] [color-scheme:dark] calm-transition cursor-pointer"
             >
-              {appStore.playbackRate}x
-            </button>
+              {#each speeds as speed (speed)}
+                <option value={speed}>{String(speed).replace(".", ",")}×</option>
+              {/each}
+            </select>
 
             <button
               type="button"
