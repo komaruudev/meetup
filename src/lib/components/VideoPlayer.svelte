@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { checkProjectRecording, mediaAssetUrl } from "../api";
-  import { formatTimestamp, mediaExtension, parseTimestampToMs, speakerTheme } from "../format";
+  import { formatBookmarkTime, formatTimestamp, mediaExtension, parseTimestampToMs, speakerTheme } from "../format";
   import { forgetPlaybackProgress, readPlaybackProgress, recordPlaybackProgress } from "../playback-progress";
   import { appStore } from "../state.svelte";
 
@@ -190,6 +190,20 @@
   function closeJump() {
     jumpProjectId = null;
     jumpButton?.focus();
+  }
+
+  async function copyPlaybackTimestamp() {
+    const element = videoEl;
+    if (!element || !canJump || !isCurrentVideo(element)) return;
+    const positionMs = Math.round(element.currentTime * 1000);
+    if (!Number.isSafeInteger(positionMs) || positionMs < 0) return;
+    const timestamp = formatBookmarkTime(positionMs);
+    try {
+      await navigator.clipboard.writeText(timestamp);
+      if (isCurrentVideo(element)) appStore.showToast("таймкод скопирован", "success");
+    } catch {
+      if (isCurrentVideo(element)) appStore.showToast("не удалось скопировать таймкод", "error");
+    }
   }
 
   function submitJump(event: SubmitEvent) {
@@ -810,6 +824,9 @@
             />
             <button type="submit" class="glass-btn-tonal rounded-full px-3 py-1 text-[12px] cursor-pointer">
               перейти
+            </button>
+            <button type="button" onclick={copyPlaybackTimestamp} class="glass-btn-tonal rounded-full px-3 py-1 text-[12px] cursor-pointer">
+              копировать текущее время
             </button>
             {#if jumpError}
               <span id="player-time-jump-error" role="status" class="text-[12px] text-[#F28B82]">{jumpError}</span>
