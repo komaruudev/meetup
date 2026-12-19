@@ -141,14 +141,21 @@
     if (searchOpen) bookmarkSearchInput?.focus();
   }
 
-  async function copyBookmarks() {
-    if (loading || bookmarks.length === 0 || !isCurrent(projectId)) return;
-    const list = formatBookmarkList(bookmarks);
+  async function copyBookmarks(matchesOnly: boolean) {
+    const id = projectId;
+    const query = bookmarkQuery;
+    const source = matchesOnly ? visibleBookmarks : bookmarks;
+    if (loading || source.length === 0 || !isCurrent(id) ||
+        (matchesOnly && (!searchOpen || !query.trim()))) return;
+    const text = formatBookmarkList(source);
+    const stillCurrent = () => isCurrent(id) && (!matchesOnly || (searchOpen && bookmarkQuery === query));
     try {
-      await navigator.clipboard.writeText(list);
-      appStore.showToast("список закладок скопирован", "success");
+      await navigator.clipboard.writeText(text);
+      if (stillCurrent()) {
+        appStore.showToast(matchesOnly ? "найденные закладки скопированы" : "список закладок скопирован", "success");
+      }
     } catch {
-      appStore.showToast("не удалось скопировать закладки", "error");
+      if (stillCurrent()) appStore.showToast("не удалось скопировать закладки", "error");
     }
   }
 </script>
@@ -182,7 +189,7 @@
       {#if bookmarks.length > 0}
         <button
           type="button"
-          onclick={copyBookmarks}
+          onclick={() => copyBookmarks(false)}
           disabled={loading}
           class="glass-btn-tonal rounded-full px-3 py-1 text-[12px] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
         >{searchOpen && bookmarkQuery.trim() ? "копировать весь список" : "копировать список"}</button>
@@ -234,6 +241,14 @@
       <span role="status" class="text-[11px] text-[#9AA0A6]">
         {visibleBookmarks.length === 0 ? "закладки не найдены" : `найдено: ${visibleBookmarks.length}`}
       </span>
+      {#if bookmarkQuery.trim()}
+        <button
+          type="button"
+          onclick={() => copyBookmarks(true)}
+          disabled={loading || visibleBookmarks.length === 0}
+          class="glass-btn-tonal rounded-full px-3 py-1 text-[12px] cursor-pointer disabled:opacity-40"
+        >копировать найденные</button>
+      {/if}
     </div>
   {/if}
 
