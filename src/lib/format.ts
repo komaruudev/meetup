@@ -30,20 +30,17 @@ export function formatTimestamp(ms: number): string {
 
 /** Parse `MM:SS` or `HH:MM:SS` timestamp string into milliseconds. */
 export function parseTimestampToMs(raw: string): number | null {
-  const cleaned = raw.trim().replace(/^[[(]+|[\])]+$/g, "");
-  const parts = cleaned.split(":");
-  if (parts.length !== 2 && parts.length !== 3) return null;
-  const nums = parts.map((p) => Number(p));
-  if (nums.some((n) => !Number.isInteger(n) || n < 0)) return null;
+  const trimmed = raw.trim();
+  const wrapped = (trimmed.startsWith("[") && trimmed.endsWith("]")) ||
+    (trimmed.startsWith("(") && trimmed.endsWith(")"));
+  const value = wrapped ? trimmed.slice(1, -1) : trimmed;
+  if (!/^\d+:\d{1,2}(?::\d{1,2})?$/.test(value)) return null;
 
-  if (nums.length === 2) {
-    const [m, s] = nums;
-    if (s >= 60) return null;
-    return (m * 60 + s) * 1000;
-  }
-  const [h, m, s] = nums;
-  if (m >= 60 || s >= 60) return null;
-  return (h * 3600 + m * 60 + s) * 1000;
+  const [first, second, third] = value.split(":").map(Number);
+  const seconds = third === undefined ? second : third;
+  if (seconds >= 60 || (third !== undefined && second >= 60)) return null;
+  const ms = (third === undefined ? first * 60 + seconds : first * 3600 + second * 60 + seconds) * 1000;
+  return Number.isSafeInteger(ms) ? ms : null;
 }
 
 export function pluralizeRu(count: number, one: string, few: string, many: string): string {

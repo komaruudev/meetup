@@ -1,6 +1,7 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { mediaAssetUrl } from "../api";
-  import { formatTimestamp, mediaExtension, speakerTheme } from "../format";
+  import { formatTimestamp, mediaExtension, parseTimestampToMs, speakerTheme } from "../format";
   import { appStore } from "../state.svelte";
 
   let videoEl = $state<HTMLVideoElement | null>(null);
@@ -9,6 +10,15 @@
   let isAudioOnlyExt = $state(false);
   let hasVisualTrack = $state(true);
   let mediaLoadFailed = $state(false);
+  let jumpProjectId = $state<string | null>(null);
+  let jumpText = $state("");
+  let jumpError = $state("");
+  let jumpInput = $state<HTMLInputElement | null>(null);
+  let jumpButton = $state<HTMLButtonElement | null>(null);
+  let canJump = $derived(
+    videoEl !== null && !mediaLoadFailed &&
+    Number.isFinite(appStore.durationMs) && appStore.durationMs > 0,
+  );
 
   let editingTitle = $state(false);
   let titleDraft = $state("");
@@ -64,6 +74,48 @@
     mediaLoadFailed = false;
     renamingSpeakerId = null;
   });
+
+  $effect(() => {
+    if (!canJump || jumpProjectId !== appStore.activeProject?.summary.id) {
+      jumpProjectId = null;
+    }
+  });
+
+  async function toggleJump() {
+    if (jumpProjectId !== null) {
+      closeJump();
+      return;
+    }
+    const id = appStore.activeProject?.summary.id;
+    if (!id || !canJump) return;
+    jumpText = formatTimestamp(appStore.currentTimeMs);
+    jumpError = "";
+    jumpProjectId = id;
+    await tick();
+    if (jumpProjectId === id) {
+      jumpInput?.focus();
+      jumpInput?.select();
+    }
+  }
+
+  function closeJump() {
+    jumpProjectId = null;
+    jumpButton?.focus();
+  }
+
+  function submitJump(event: SubmitEvent) {
+    event.preventDefault();
+    if (!canJump || jumpProjectId !== appStore.activeProject?.summary.id) return;
+    const targetMs = parseTimestampToMs(jumpText);
+    if (targetMs === null) {
+      jumpError = "введите таймкод, например 01:23 или 01:02:03";
+    } else if (targetMs > appStore.durationMs) {
+      jumpError = "таймкод за пределами записи";
+    } else {
+      appStore.requestSeek(targetMs);
+      closeJump();
+    }
+  }
 
   // React to seek requests from transcript or AI summary clickable timestamps
   $effect(() => {
@@ -376,7 +428,16 @@
           </div>
 
           <div class="font-mono-tabular text-[12px] text-[#E8EAED] flex items-center gap-1.5">
-            <span>{formatTimestamp(appStore.currentTimeMs)}</span>
+            <button
+              type="button"
+              bind:this={jumpButton}
+              onclick={toggleJump}
+              disabled={!canJump}
+              aria-label={`перейти к таймкоду, сейчас ${formatTimestamp(appStore.currentTimeMs)}`}
+              aria-expanded={jumpProjectId !== null}
+              aria-controls={jumpProjectId !== null ? "player-time-jump" : undefined}
+              class="rounded-full px-1.5 py-0.5 hover:bg-white/[0.09] hover:text-[#A8C7FA] disabled:opacity-50 cursor-pointer"
+            >{formatTimestamp(appStore.currentTimeMs)}</button>
             <span class="text-[#9AA0A6]/50">/</span>
             <span class="text-[#9AA0A6]">{formatTimestamp(effectiveDurationMs)}</span>
           </div>
@@ -422,6 +483,33 @@
             />
           </div>
         </div>
+        {#if jumpProjectId !== null}
+          <form id="player-time-jump" onsubmit={submitJump} class="flex flex-wrap items-center gap-2 px-1">
+            <input
+              type="text"
+              bind:this={jumpInput}
+              bind:value={jumpText}
+              oninput={() => (jumpError = "")}
+              onkeydown={(event) => {
+                if (event.key === "Escape" && !event.isComposing) {
+                  event.stopPropagation();
+                  closeJump();
+                }
+              }}
+              placeholder="01:23"
+              aria-label="таймкод записи"
+              aria-invalid={jumpError.length > 0}
+              aria-describedby={jumpError ? "player-time-jump-error" : undefined}
+              class="glass-input w-28 rounded-full px-2.5 py-1 font-mono-tabular text-[12px]"
+            />
+            <button type="submit" class="glass-btn-tonal rounded-full px-3 py-1 text-[12px] cursor-pointer">
+              перейти
+            </button>
+            {#if jumpError}
+              <span id="player-time-jump-error" role="status" class="text-[12px] text-[#F28B82]">{jumpError}</span>
+            {/if}
+          </form>
+        {/if}
       </div>
     </div>
 
