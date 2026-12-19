@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import { formatTimestamp, pluralizePasses, speakerTheme } from "../format";
   import { estimateSpeakerCoverage } from "../speaker-coverage";
   import { appStore } from "../state.svelte";
@@ -126,16 +126,38 @@
     if (activeIndex === lastAutoScrolledIdx) return;
     lastAutoScrolledIdx = activeIndex;
 
-    const el = scrollEl.querySelector(`[data-seg-idx="${activeIndex}"]`) as HTMLElement | null;
-    if (el) {
-      el.scrollIntoView({ behavior: "smooth", block: "nearest" });
-    } else if (useVirtualization) {
-      scrollEl.scrollTo({
-        top: Math.max(0, activeIndex * ESTIMATED_TRANSCRIPT_ROW_HEIGHT - viewportHeight / 3),
-        behavior: "smooth",
-      });
+    if (!scrollToVisibleSegment(scrollEl, activeIndex) && useVirtualization) {
+      scrollEl.scrollTo({ top: approximateSegmentOffset(activeIndex), behavior: "smooth" });
     }
   });
+
+  function scrollToVisibleSegment(container: HTMLDivElement, index: number): boolean {
+    const row = container.querySelector<HTMLElement>(`[data-seg-idx="${index}"]`);
+    if (!row) return false;
+    row.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    return true;
+  }
+
+  function approximateSegmentOffset(index: number): number {
+    return Math.max(0, index * ESTIMATED_TRANSCRIPT_ROW_HEIGHT - viewportHeight / 3);
+  }
+
+  async function scrollToCurrentSegment() {
+    const container = scrollEl;
+    const index = activeIndex;
+    const segment = filteredSegments[index];
+    const project = projectId;
+    if (!container || !segment || index < 0) return;
+
+    if (scrollToVisibleSegment(container, index) || !useVirtualization) return;
+    container.scrollTop = approximateSegmentOffset(index);
+    scrollTop = container.scrollTop;
+    await tick();
+
+    if (container === scrollEl && project === projectId && filteredSegments[index]?.id === segment.id) {
+      scrollToVisibleSegment(container, index);
+    }
+  }
 
   function handleScroll(ev: Event) {
     const target = ev.currentTarget as HTMLDivElement;
@@ -298,6 +320,14 @@
             class="glass-chip rounded-full px-3 py-1.5 text-[12px] whitespace-nowrap cursor-pointer"
           >время речи</button>
         {/if}
+
+        <button
+          type="button"
+          onclick={scrollToCurrentSegment}
+          disabled={activeIndex < 0}
+          title={activeIndex >= 0 ? "показать реплику на текущем таймкоде" : "на этом таймкоде нет видимой реплики"}
+          class="glass-chip rounded-full px-3 py-1.5 text-[12px] whitespace-nowrap cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+        >к текущей реплике</button>
 
         <button
           type="button"
