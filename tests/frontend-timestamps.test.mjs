@@ -12,7 +12,7 @@ const vite = await createServer({
 });
 after(() => vite.close());
 
-const { addVocabularySuggestion, formatBookmarkList, formatTimestamp, makeVocabularySuggestion, parseTimestampToMs } = await vite.ssrLoadModule("/src/lib/format.ts");
+const { addVocabularySuggestion, formatBookmarkList, formatTimestamp, formatTranscriptQuote, formatTranscriptQuotes, makeVocabularySuggestion, parseTimestampToMs } = await vite.ssrLoadModule("/src/lib/format.ts");
 const { findSummaryMatches, getMarkdownHeadings, parseInlineTokens, parseMarkdownBlocks } = await vite.ssrLoadModule("/src/lib/markdown.ts");
 
 test("accepts player timestamps and standalone timestamps copied from a quote", () => {
@@ -49,6 +49,17 @@ test("copies only bookmark timestamps and one line per optional label", () => {
     { positionMs: 3_784_005, label: "вопрос\r\nответ" },
   ]), "00:00.001\n00:01.234 — решение [Rust] *важно*\n01:03:04.005 — вопрос ответ");
   assert.equal(formatBookmarkList([]), "");
+});
+
+test("formats only the supplied transcript quotes in order with time and speaker", () => {
+  const segments = [
+    { startMs: 1250, speakerId: 2, text: "ClickHouse\nсохраняет регистр" },
+    { startMs: 3_723_000, speakerId: 1, text: "Rust хорошо подходит" },
+  ];
+  assert.equal(formatTranscriptQuote(segments[0], "Яна"), "[00:01] Яна: ClickHouse\nсохраняет регистр");
+  assert.equal(formatTranscriptQuotes(segments, (id) => id === 2 ? "Яна" : "спикер 1"),
+    "[00:01] Яна: ClickHouse\nсохраняет регистр\n\n[01:02:03] спикер 1: Rust хорошо подходит");
+  assert.equal(formatTranscriptQuotes([], () => "unused"), "");
 });
 
 test("adds a vocabulary suggestion without overwriting existing draft text", () => {

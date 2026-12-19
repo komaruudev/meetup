@@ -1,6 +1,6 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
-  import { formatTimestamp, makeVocabularySuggestion, pluralizePasses, speakerTheme } from "../format";
+  import { formatTimestamp, formatTranscriptQuote, formatTranscriptQuotes, makeVocabularySuggestion, pluralizePasses, speakerTheme } from "../format";
   import { estimateSpeakerCoverage } from "../speaker-coverage";
   import { appStore } from "../state.svelte";
   import {
@@ -306,12 +306,24 @@
   }
 
   async function copySegment(segment: DialogueSegment) {
-    const quote = `[${formatTimestamp(segment.startMs)}] ${speakerLabel(segment.speakerId)}: ${segment.text}`;
+    const quote = formatTranscriptQuote(segment, speakerLabel(segment.speakerId));
     try {
       await navigator.clipboard.writeText(quote);
       appStore.showToast("реплика скопирована", "success");
     } catch {
       appStore.showToast("не удалось скопировать реплику", "error");
+    }
+  }
+
+  async function copyMatchingSegments() {
+    if (!normalizedSearch || filteredSegments.length === 0 || !projectId) return;
+    const scope = searchScope;
+    const text = formatTranscriptQuotes(filteredSegments, speakerLabel);
+    try {
+      await navigator.clipboard.writeText(text);
+      if (searchScope === scope) appStore.showToast("найденные реплики скопированы", "success");
+    } catch {
+      if (searchScope === scope) appStore.showToast("не удалось скопировать найденные реплики", "error");
     }
   }
 
@@ -721,7 +733,13 @@
         <span role="status" class="text-[11px] text-[#9AA0A6]">
           {filteredSegments.length === 0 ? "не найдено" : searchIndex < 0 ? `найдено: ${filteredSegments.length}` : `${searchIndex + 1} из ${filteredSegments.length}`}
         </span>
-        <div class="flex items-center gap-1">
+        <div class="flex flex-wrap items-center justify-end gap-1">
+          <button
+            type="button"
+            onclick={copyMatchingSegments}
+            disabled={filteredSegments.length === 0}
+            class="glass-chip rounded-full px-2.5 py-0.5 text-[11px] disabled:opacity-40"
+          >копировать найденные реплики</button>
           <button type="button" aria-label="предыдущее совпадение" onclick={() => stepTranscriptMatch(-1)} disabled={filteredSegments.length === 0} class="glass-chip rounded-full px-2 py-0.5 text-[12px] disabled:opacity-40">‹</button>
           <button type="button" aria-label="следующее совпадение" onclick={() => stepTranscriptMatch(1)} disabled={filteredSegments.length === 0} class="glass-chip rounded-full px-2 py-0.5 text-[12px] disabled:opacity-40">›</button>
         </div>

@@ -1,4 +1,4 @@
-import type { ProjectBookmark, VocabEntry } from "./types";
+import type { DialogueSegment, ProjectBookmark, VocabEntry } from "./types";
 
 export const SPEAKER_PALETTE = [
   { text: "#A8C7FA", bg: "rgba(168, 199, 250, 0.13)", border: "rgba(168, 199, 250, 0.26)", dot: "#A8C7FA" },
@@ -26,6 +26,20 @@ export function formatTimestamp(ms: number): string {
     return `${pad(hours)}:${pad(minutes)}:${pad(seconds)}`;
   }
   return `${pad(minutes)}:${pad(seconds)}`;
+}
+
+export function formatTranscriptQuote(
+  segment: Pick<DialogueSegment, "startMs" | "text">,
+  speaker: string,
+): string {
+  return `[${formatTimestamp(segment.startMs)}] ${speaker}: ${segment.text}`;
+}
+
+export function formatTranscriptQuotes(
+  segments: readonly Pick<DialogueSegment, "startMs" | "speakerId" | "text">[],
+  speakerLabel: (id: number) => string,
+): string {
+  return segments.map((segment) => formatTranscriptQuote(segment, speakerLabel(segment.speakerId))).join("\n\n");
 }
 
 export function formatBookmarkTime(positionMs: number): string {
