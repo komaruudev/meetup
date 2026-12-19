@@ -8,7 +8,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "check": "svelte-check --tsconfig ./tsconfig.json",
-    "test:frontend": "node --test tests/frontend-timestamps.test.mjs",
+    "test:frontend": "node --test tests/frontend-timestamps.test.mjs tests/frontend-speakers.test.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { formatTimestamp, pluralizePasses, speakerTheme } from "../format";
+  import { estimateSpeakerCoverage } from "../speaker-coverage";
   import { appStore } from "../state.svelte";
   import type { DialogueSegment } from "../types";
   import BookmarksBar from "./BookmarksBar.svelte";
@@ -32,9 +33,13 @@
       : null,
   );
   let normalizedSearch = $derived(appStore.searchQuery.trim().toLowerCase());
+  let overviewProject = $state<string | null>(null);
+  let showingOverview = $derived(overviewProject !== null && overviewProject === projectId);
+  let speakerCoverage = $derived(showingOverview ? estimateSpeakerCoverage(segments) : []);
 
   $effect.pre(() => {
     if (speakerSelection && selectedSpeakerId === null) speakerSelection = null;
+    if (overviewProject !== null && overviewProject !== projectId) overviewProject = null;
   });
 
   function selectSpeaker(value: string) {
@@ -165,6 +170,13 @@
     }
   }
 
+  function speakerOptionLabel(id: number): string {
+    const label = speakerLabel(id);
+    return speakerIds.some((other) => other !== id && speakerLabel(other) === label)
+      ? `${label} · ${id}`
+      : label;
+  }
+
   function matchesSearch(wordText: string): boolean {
     const q = appStore.searchQuery.trim().toLowerCase();
     return q.length > 0 && wordText.toLowerCase().includes(q);
@@ -273,11 +285,19 @@
           >
             <option value="">все спикеры</option>
             {#each speakerIds as id (id)}
-              {@const label = speakerLabel(id)}
-              {@const duplicate = speakerIds.some((other) => other !== id && speakerLabel(other) === label)}
-              <option value={id}>{duplicate ? `${label} · ${id}` : label}</option>
+              <option value={id}>{speakerOptionLabel(id)}</option>
             {/each}
           </select>
+        {/if}
+
+        {#if hasSegments}
+          <button
+            type="button"
+            onclick={() => (overviewProject = showingOverview ? null : projectId ?? null)}
+            aria-expanded={showingOverview}
+            aria-controls={showingOverview ? "speaker-coverage" : undefined}
+            class="glass-chip rounded-full px-3 py-1.5 text-[12px] whitespace-nowrap cursor-pointer"
+          >время речи</button>
         {/if}
 
         <button
@@ -416,6 +436,32 @@
           {/if}
         </div>
       </div>
+    {/if}
+
+    {#if showingOverview}
+      <section id="speaker-coverage" aria-label="примерное время речи" class="shrink-0 border-b border-white/[0.07] px-4 py-2">
+        <p class="mb-1.5 text-[11px] text-[#9AA0A6]">примерное время речи по расшифровке</p>
+        {#if speakerCoverage.length > 0}
+          <ul class="flex max-h-24 flex-wrap gap-1.5 overflow-y-auto">
+            {#each speakerCoverage as speaker (speaker.speakerId)}
+              <li>
+                <button
+                  type="button"
+                  onclick={() => selectSpeaker(selectedSpeakerId === speaker.speakerId ? "" : String(speaker.speakerId))}
+                  aria-pressed={selectedSpeakerId === speaker.speakerId}
+                  disabled={speakerIds.length < 2}
+                  class="glass-chip rounded-full px-2.5 py-1 text-[12px] aria-pressed:bg-[#A8C7FA]/15 aria-pressed:text-[#A8C7FA] cursor-pointer disabled:cursor-default"
+                >
+                  {speakerOptionLabel(speaker.speakerId)}
+                  <span class="ml-1 font-mono-tabular text-[#9AA0A6]">{speaker.speechMs < 1000 ? "< 0:01" : formatTimestamp(speaker.speechMs)}</span>
+                </button>
+              </li>
+            {/each}
+          </ul>
+        {:else}
+          <p class="text-[12px] text-[#9AA0A6]">пока нет данных о времени речи</p>
+        {/if}
+      </section>
     {/if}
 
     {#if appStore.activeProject}
