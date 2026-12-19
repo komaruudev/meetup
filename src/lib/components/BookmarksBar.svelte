@@ -15,6 +15,7 @@
   let searchOpen = $state(false);
   let bookmarkQuery = $state("");
   let bookmarkSearchInput = $state<HTMLInputElement | null>(null);
+  let bookmarkSearchToggle = $state<HTMLButtonElement | null>(null);
   let visibleBookmarks = $derived(searchOpen ? findBookmarks(bookmarks, bookmarkQuery) : bookmarks);
   let editingPosition = $state<number | null>(null);
   let labelDraft = $state("");
@@ -131,14 +132,35 @@
     }
   }
 
+  function closeBookmarkSearch() {
+    searchOpen = false;
+    bookmarkQuery = "";
+    bookmarkSearchToggle?.focus();
+  }
+
   async function toggleBookmarkSearch() {
-    searchOpen = !searchOpen;
-    if (!searchOpen) {
-      bookmarkQuery = "";
+    if (searchOpen) {
+      closeBookmarkSearch();
       return;
     }
+    searchOpen = true;
     await tick();
     if (searchOpen) bookmarkSearchInput?.focus();
+  }
+
+  function handleBookmarkSearchKey(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.isComposing || event.repeat ||
+        event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeBookmarkSearch();
+      return;
+    }
+    if (event.key !== "Enter" || loading || saving || !bookmarkQuery.trim() ||
+        visibleBookmarks.length !== 1 || !isCurrent(projectId)) return;
+    event.preventDefault();
+    seekToBookmark(visibleBookmarks[0].positionMs);
   }
 
   async function copyBookmarks(matchesOnly: boolean) {
@@ -195,6 +217,7 @@
         >{searchOpen && bookmarkQuery.trim() ? "копировать весь список" : "копировать список"}</button>
         <button
           type="button"
+          bind:this={bookmarkSearchToggle}
           onclick={toggleBookmarkSearch}
           aria-expanded={searchOpen}
           aria-controls={searchOpen ? "bookmark-search" : undefined}
@@ -234,6 +257,8 @@
         type="search"
         bind:this={bookmarkSearchInput}
         bind:value={bookmarkQuery}
+        onkeydown={handleBookmarkSearchKey}
+        aria-describedby={bookmarkQuery.trim() && visibleBookmarks.length === 1 ? "bookmark-search-shortcut" : undefined}
         aria-label="подпись или таймкод закладки"
         placeholder="подпись или таймкод"
         class="glass-input min-w-32 flex-1 rounded-full px-3 py-1 text-[12px]"
@@ -241,6 +266,9 @@
       <span role="status" class="text-[11px] text-[#9AA0A6]">
         {visibleBookmarks.length === 0 ? "закладки не найдены" : `найдено: ${visibleBookmarks.length}`}
       </span>
+      {#if bookmarkQuery.trim() && visibleBookmarks.length === 1}
+        <span id="bookmark-search-shortcut" class="basis-full text-[11px] text-[#9AA0A6]">Enter — перейти к закладке</span>
+      {/if}
       {#if bookmarkQuery.trim()}
         <button
           type="button"
