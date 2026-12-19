@@ -12,7 +12,7 @@ const vite = await createServer({
 });
 after(() => vite.close());
 
-const { formatBookmarkList, formatTimestamp, parseTimestampToMs } = await vite.ssrLoadModule("/src/lib/format.ts");
+const { addVocabularySuggestion, formatBookmarkList, formatTimestamp, makeVocabularySuggestion, parseTimestampToMs } = await vite.ssrLoadModule("/src/lib/format.ts");
 const { parseInlineTokens, parseMarkdownBlocks } = await vite.ssrLoadModule("/src/lib/markdown.ts");
 
 test("accepts player timestamps and standalone timestamps copied from a quote", () => {
@@ -49,6 +49,19 @@ test("copies only bookmark timestamps and one line per optional label", () => {
     { positionMs: 3_784_005, label: "вопрос\r\nответ" },
   ]), "00:00.001\n00:01.234 — решение [Rust] *важно*\n01:03:04.005 — вопрос ответ");
   assert.equal(formatBookmarkList([]), "");
+});
+
+test("adds a vocabulary suggestion without overwriting existing draft text", () => {
+  const suggestion = makeVocabularySuggestion("ClickHouse", "кликхаус");
+  assert.deepEqual(suggestion, { canonical: "ClickHouse", aliases: ["кликхаус"] });
+  const draft = "# комментарий\r\nClickHouse | кликхауз  \r\nRust";
+  const added = addVocabularySuggestion(draft, suggestion);
+  assert.equal(added.text, "# комментарий\r\nClickHouse | кликхауз, кликхаус  \r\nRust");
+  assert.equal(addVocabularySuggestion(added.text, suggestion).status, "present");
+  assert.deepEqual(addVocabularySuggestion("другое | КЛИКХАУС", suggestion), { status: "conflict", text: "другое | КЛИКХАУС" });
+  assert.equal(makeVocabularySuggestion("hi|bye", "hi"), null);
+  assert.deepEqual(makeVocabularySuggestion("Rust", "RUST"), { canonical: "Rust", aliases: [] });
+  assert.deepEqual(makeVocabularySuggestion("Rust", "x,y"), { canonical: "Rust", aliases: [] });
 });
 
 test("turns valid summary timestamps into seek tokens", () => {

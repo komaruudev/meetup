@@ -6,7 +6,7 @@
     pickVocabExportFile,
     pickVocabImportFile,
   } from "../api";
-  import { formatVocabText, parseVocabText, pluralizeTerms } from "../format";
+  import { addVocabularySuggestion, formatVocabText, parseVocabText, pluralizeTerms } from "../format";
   import { appStore } from "../state.svelte";
   import type { VocabProfile } from "../types";
 
@@ -22,10 +22,30 @@
   let parsedCount = $derived(parseVocabText(textDraft).length);
 
   $effect(() => {
-    if (appStore.vocabOpen && !selectedId && appStore.vocabProfiles.length > 0) {
+    if (appStore.vocabOpen && selectedId === null && appStore.vocabProfiles.length > 0) {
       selectProfile(appStore.vocabProfiles[0]);
     }
   });
+
+  $effect(() => {
+    if (!appStore.vocabOpen) appStore.vocabSuggestion = null;
+  });
+
+  function useSuggestion() {
+    const suggestion = appStore.vocabSuggestion;
+    if (!suggestion || selectedId === null) return;
+    const result = addVocabularySuggestion(textDraft, suggestion);
+    if (result.status === "conflict") {
+      appStore.showToast("это слово или вариант уже относится к другой записи словаря", "info");
+      return;
+    }
+    textDraft = result.text;
+    appStore.vocabSuggestion = null;
+    appStore.showToast(
+      result.status === "present" ? "слово уже в черновике" : "слово добавлено в черновик, сохраните профиль",
+      "info",
+    );
+  }
 
   function selectProfile(profile: VocabProfile) {
     selectedId = profile.id;
@@ -155,6 +175,20 @@
         </svg>
       </button>
     </div>
+
+    {#if appStore.vocabSuggestion}
+      <div class="shrink-0 flex flex-wrap items-center gap-2 border-b border-white/[0.08] px-6 py-2 text-[12px]">
+        <p class="min-w-0 flex-1 text-[#E8EAED]">
+          для словаря: <span class="text-[#A8C7FA]">{formatVocabText([appStore.vocabSuggestion])}</span>
+        </p>
+        <button type="button" onclick={useSuggestion} disabled={selectedId === null} class="glass-btn-tonal rounded-full px-3 py-1 disabled:opacity-40">
+          добавить в черновик профиля
+        </button>
+        <button type="button" onclick={() => (appStore.vocabSuggestion = null)} class="rounded-full px-2 py-1 text-[#9AA0A6]">
+          убрать
+        </button>
+      </div>
+    {/if}
 
     <!-- Main split: profile list + editor -->
     <div class="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-[248px_1fr]">

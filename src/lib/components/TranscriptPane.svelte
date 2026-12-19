@@ -1,6 +1,6 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
-  import { formatTimestamp, pluralizePasses, speakerTheme } from "../format";
+  import { formatTimestamp, makeVocabularySuggestion, pluralizePasses, speakerTheme } from "../format";
   import { estimateSpeakerCoverage } from "../speaker-coverage";
   import { appStore } from "../state.svelte";
   import {
@@ -242,6 +242,19 @@
   function chooseWord(index: number) {
     editWordIndex = index;
     wordDraft = wordEdit?.segment.words[index]?.text ?? "";
+  }
+
+  function suggestWordForVocabulary() {
+    const edit = wordEdit;
+    const original = edit?.segment.words[editWordIndex]?.text;
+    if (!edit || edit.projectId !== projectId || !original || !validWordDraft) return;
+    const suggestion = makeVocabularySuggestion(wordDraft, original);
+    if (!suggestion) {
+      appStore.showToast("этот символ нельзя использовать в черновике словаря", "info");
+      return;
+    }
+    appStore.vocabSuggestion = suggestion;
+    appStore.vocabOpen = true;
   }
 
   async function saveWord(event: SubmitEvent) {
@@ -611,6 +624,7 @@
           class="glass-input min-w-32 flex-1 rounded-full px-3 py-1 text-[12px]"
         />
         <button type="submit" disabled={!validWordDraft || savingWord || appStore.pipeline.active} class="glass-btn-tonal rounded-full px-3 py-1 text-[12px] disabled:opacity-40">сохранить</button>
+        <button type="button" onclick={suggestWordForVocabulary} disabled={!validWordDraft || savingWord} class="glass-btn-tonal rounded-full px-3 py-1 text-[12px] disabled:opacity-40">предложить для словаря</button>
         <button type="button" onclick={() => (wordEdit = null)} class="px-2 py-1 text-[12px] text-[#9AA0A6]">закрыть</button>
         <p class="basis-full text-[11px] text-[#9AA0A6]">одно слово без пробелов, таймкод и спикер сохраняются</p>
       </form>

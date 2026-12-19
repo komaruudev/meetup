@@ -22,6 +22,7 @@ import type {
   SummaryExportFormat,
   TimedWordCorrection,
   TranscribeEvent,
+  VocabEntry,
   VocabProfile,
 } from "./types";
 
@@ -142,6 +143,7 @@ export class MeetupStore {
   settingsOpen = $state(false);
   settingsInitialTab = $state<SettingsTab>("models");
   vocabOpen = $state(false);
+  vocabSuggestion = $state.raw<VocabEntry | null>(null);
   projectsOpen = $state(false);
 
   // Transient toast message

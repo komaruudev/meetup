@@ -158,6 +158,60 @@ export function formatVocabText(entries: VocabEntry[]): string {
     .join("\n");
 }
 
+function vocabKey(term: string): string {
+  return term.normalize().toLocaleLowerCase("ru-RU");
+}
+
+function safeVocabSuggestionTerm(term: string): boolean {
+  return Boolean(term) && !term.startsWith("#") && !term.startsWith("//") &&
+    !/[|,;\u0000-\u001f\u007f\u2028\u2029]/.test(term);
+}
+
+export function makeVocabularySuggestion(canonical: string, original: string): VocabEntry | null {
+  const name = canonical.trim();
+  const alias = original.trim();
+  if (!safeVocabSuggestionTerm(name)) return null;
+  return {
+    canonical: name,
+    aliases: safeVocabSuggestionTerm(alias) && vocabKey(alias) !== vocabKey(name) ? [alias] : [],
+  };
+}
+
+export function addVocabularySuggestion(
+  draft: string,
+  suggestion: VocabEntry,
+): { status: "added" | "present" | "conflict"; text: string } {
+  const name = vocabKey(suggestion.canonical);
+  const alias = suggestion.aliases[0];
+  const aliasKey = alias ? vocabKey(alias) : null;
+  let existing: { end: number; separator: string } | null = null;
+  for (const match of draft.matchAll(/[^\r\n]+/g)) {
+    const [line] = match;
+    const [entry] = parseVocabText(line);
+    if (!entry) continue;
+    const entryKey = vocabKey(entry.canonical);
+    const aliases = entry.aliases.map(vocabKey);
+    if (entryKey === name) {
+      if (!aliasKey || aliases.includes(aliasKey)) return { status: "present", text: draft };
+      existing ??= {
+        end: (match.index ?? 0) + line.trimEnd().length,
+        separator: line.includes("|") ? entry.aliases.length > 0 ? ", " : " " : " | ",
+      };
+    } else if (aliases.includes(name) || (aliasKey && (entryKey === aliasKey || aliases.includes(aliasKey)))) {
+      return { status: "conflict", text: draft };
+    }
+  }
+
+  if (existing && alias) {
+    return {
+      status: "added",
+      text: draft.slice(0, existing.end) + existing.separator + alias + draft.slice(existing.end),
+    };
+  }
+  const separator = !draft || draft.endsWith("\n") ? "" : draft.includes("\r\n") ? "\r\n" : "\n";
+  return { status: "added", text: draft + separator + formatVocabText([suggestion]) };
+}
+
 export const SUPPORTED_MEDIA_EXTENSIONS = [
   "mp4",
   "mkv",
