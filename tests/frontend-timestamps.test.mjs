@@ -1,0 +1,63 @@
+import assert from "node:assert/strict";
+import { after, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { createServer } from "vite";
+
+// Use the existing TypeScript loader without starting a listening server.
+const vite = await createServer({
+  root: fileURLToPath(new URL("../", import.meta.url)),
+  configFile: false,
+  appType: "custom",
+  server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+});
+after(() => vite.close());
+
+const { formatTimestamp, parseTimestampToMs } = await vite.ssrLoadModule("/src/lib/format.ts");
+const { parseInlineTokens, parseMarkdownBlocks } = await vite.ssrLoadModule("/src/lib/markdown.ts");
+
+test("accepts player timestamps and standalone timestamps copied from a quote", () => {
+  for (const [text, expected] of [
+    ["00:00", 0],
+    ["  [01:23]  ", 83_000],
+    ["(01:02:03)", 3_723_000],
+    ["59:59", 3_599_000],
+    ["120:00", 7_200_000],
+    ["123:59:59", 446_399_000],
+  ]) {
+    assert.equal(parseTimestampToMs(text), expected, text);
+  }
+
+  for (const ms of [0, 7_000, 3_599_000, 3_600_000, 91_100_000]) {
+    assert.equal(parseTimestampToMs(formatTimestamp(ms)), ms);
+  }
+});
+
+test("rejects malformed or unsafe timestamps instead of seeking", () => {
+  for (const text of [
+    "", ":05", "1e1:00", "-01:20", "00:60", "00:60:00", "01:00:60",
+    "[01:23", "01:23)", "[01:23)", "[01:23] speaker: quote", "01: 23",
+    "999999999999999999:00",
+  ]) {
+    assert.equal(parseTimestampToMs(text), null, text);
+  }
+});
+
+test("turns valid summary timestamps into seek tokens", () => {
+  assert.deepEqual(parseInlineTokens("решение [01:23] и итог [01:02:03]"), [
+    { kind: "text", text: "решение " },
+    { kind: "timestamp", label: "01:23", ms: 83_000 },
+    { kind: "text", text: " и итог " },
+    { kind: "timestamp", label: "01:02:03", ms: 3_723_000 },
+  ]);
+});
+
+test("keeps invalid and code-formatted timestamps as text", () => {
+  assert.deepEqual(parseInlineTokens("[12:60] `[01:23]`"), [
+    { kind: "text", text: "[12:60]" },
+    { kind: "text", text: " " },
+    { kind: "code", text: "[01:23]" },
+  ]);
+  assert.deepEqual(parseMarkdownBlocks("```text\r\n[01:23]\r\n```"), [
+    { kind: "code", lang: "text", text: "[01:23]" },
+  ]);
+});
