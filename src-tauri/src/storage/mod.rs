@@ -1227,27 +1227,25 @@ impl Storage {
 
 /// Convert arbitrary user search text into a safe FTS5 prefix query (`"word1"* "word2"*`).
 fn sanitize_fts_query(raw: &str) -> String {
-    let tokens: Vec<String> = raw
-        .split_whitespace()
-        .map(|part| {
-            part.chars()
-                .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
-                .collect::<String>()
-        })
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    if tokens.is_empty() {
-        return String::new();
-    }
-
-    let mut out = String::with_capacity(raw.len() + tokens.len() * 4);
-    for (idx, tok) in tokens.iter().enumerate() {
-        if idx > 0 {
-            out.push(' ');
+    let mut out = String::with_capacity(raw.len().saturating_add(16));
+    let mut in_token = false;
+    for character in raw.chars() {
+        if character.is_alphanumeric() {
+            if !in_token {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push('"');
+                in_token = true;
+            }
+            out.push(character);
+        } else if in_token && !matches!(character, '\u{0300}'..='\u{036f}') {
+            // Common decomposed diacritics must not break the base word.
+            out.push_str("\"*");
+            in_token = false;
         }
-        out.push('"');
-        out.push_str(tok);
+    }
+    if in_token {
         out.push_str("\"*");
     }
     out
@@ -1413,6 +1411,55 @@ mod tests {
             reopened.list_project_bookmarks(&second.id)?,
             [bookmark(12_345, None)]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn fts_search_matches_punctuated_queries_without_parsing_operators() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+        let storage = Storage::open(dir.path().join("test.db"), dir.path().join("models"))?;
+        let project = storage.create_project("test", "test.mp4", 9_000, None, None, None)?;
+        let segments = [
+            (
+                "technical",
+                "Tokio,ClickHouse C++ rust_async fast-path résumé",
+            ),
+            ("cyrillic", "решение/вопрос и тест"),
+            ("operators", "OR NEAR labels"),
+        ]
+        .map(|(id, text)| DialogueSegment {
+            id: id.to_string(),
+            speaker_id: 0,
+            start_ms: 0,
+            end_ms: 1_000,
+            text: text.to_string(),
+            words: Vec::new(),
+        });
+        storage.save_project_segments(&project.id, &segments)?;
+
+        for (query, expected) in [
+            ("Tokio,Click", "technical"),
+            ("C++  rust_async", "technical"),
+            ("fast-path", "technical"),
+            ("résumé", "technical"),
+            ("re\u{0301}sume\u{0301}", "technical"),
+            ("решение/вопр", "cyrillic"),
+            ("\"OR\":NEAR*", "operators"),
+        ] {
+            let hits = storage.search_transcripts(query, 1)?;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].segment_id, expected);
+        }
+        for query in ["  +_*:\\", "Tokio OR решение", "NEAR(Tokio, ClickHouse)"] {
+            assert!(matches!(
+                storage.search_transcripts(query, 50)?.as_slice(),
+                []
+            ));
+        }
+        assert!(matches!(
+            storage.search_transcripts("Tokio", 0)?.as_slice(),
+            []
+        ));
         Ok(())
     }
 
