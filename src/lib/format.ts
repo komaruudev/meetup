@@ -46,6 +46,18 @@ export function formatBookmarkTime(positionMs: number): string {
   return `${formatTimestamp(positionMs)}.${String(positionMs % 1000).padStart(3, "0")}`;
 }
 
+export function findBookmarks(
+  bookmarks: readonly ProjectBookmark[],
+  query: string,
+): readonly ProjectBookmark[] {
+  const lower = (text: string) => text.normalize().toLocaleLowerCase("ru-RU");
+  const needle = lower(query.trim());
+  if (!needle) return bookmarks;
+  return bookmarks.filter(({ positionMs, label }) =>
+    formatBookmarkTime(positionMs).includes(needle) || (label !== null && lower(label).includes(needle)),
+  );
+}
+
 export function formatBookmarkList(bookmarks: readonly ProjectBookmark[]): string {
   return bookmarks.map(({ positionMs, label }) => {
     const time = formatBookmarkTime(positionMs);

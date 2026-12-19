@@ -4,7 +4,7 @@ import { createFrontendTestServer } from "./frontend-test-server.mjs";
 
 const vite = await createFrontendTestServer();
 
-const { addVocabularySuggestion, findVocabularyConflicts, formatBookmarkList, formatTimestamp, formatTranscriptQuote, formatTranscriptQuotes, makeVocabularySuggestion, parseTimestampToMs } = await vite.ssrLoadModule("/src/lib/format.ts");
+const { addVocabularySuggestion, findBookmarks, findVocabularyConflicts, formatBookmarkList, formatTimestamp, formatTranscriptQuote, formatTranscriptQuotes, makeVocabularySuggestion, parseTimestampToMs } = await vite.ssrLoadModule("/src/lib/format.ts");
 const { findSummaryMatches, getMarkdownHeadings, getMarkdownSection, getSummaryChecklist, parseInlineTokens, parseMarkdownBlocks, toggleSavedSummaryTask } = await vite.ssrLoadModule("/src/lib/markdown.ts");
 
 test("accepts player timestamps and standalone timestamps copied from a quote", () => {
@@ -41,6 +41,19 @@ test("copies only bookmark timestamps and one line per optional label", () => {
     { positionMs: 3_784_005, label: "вопрос\r\nответ" },
   ]), "00:00.001\n00:01.234 — решение [Rust] *важно*\n01:03:04.005 — вопрос ответ");
   assert.equal(formatBookmarkList([]), "");
+});
+
+test("finds bookmarks by the visible timecode or normalized label without reordering", () => {
+  const bookmarks = [
+    { positionMs: 2005, label: "Решение" },
+    { positionMs: 5543212, label: null },
+    { positionMs: 5600000, label: "Résumé" },
+  ];
+  assert.deepEqual(findBookmarks(bookmarks, "  РЕШЕНИЕ "), [bookmarks[0]]);
+  assert.deepEqual(findBookmarks(bookmarks, "01:32:23.212"), [bookmarks[1]]);
+  assert.deepEqual(findBookmarks(bookmarks, "RE\u0301SUME\u0301"), [bookmarks[2]]);
+  assert.deepEqual(findBookmarks(bookmarks, "01:32"), [bookmarks[1]]);
+  assert.equal(findBookmarks(bookmarks, " "), bookmarks);
 });
 
 test("formats only the supplied transcript quotes in order with time and speaker", () => {

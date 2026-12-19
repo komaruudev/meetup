@@ -7,11 +7,15 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { labelProjectBookmark, listProjectBookmarks, setProjectBookmark } from "../api";
-  import { formatBookmarkList, formatBookmarkTime } from "../format";
+  import { findBookmarks, formatBookmarkList, formatBookmarkTime } from "../format";
   import { appStore } from "../state.svelte";
 
   let { projectId, utteranceStartMs = null }: { projectId: string; utteranceStartMs?: number | null } = $props();
   let bookmarks = $state.raw<ProjectBookmark[]>([]);
+  let searchOpen = $state(false);
+  let bookmarkQuery = $state("");
+  let bookmarkSearchInput = $state<HTMLInputElement | null>(null);
+  let visibleBookmarks = $derived(searchOpen ? findBookmarks(bookmarks, bookmarkQuery) : bookmarks);
   let editingPosition = $state<number | null>(null);
   let labelDraft = $state("");
   let labelInput = $state<HTMLInputElement | null>(null);
@@ -127,6 +131,16 @@
     }
   }
 
+  async function toggleBookmarkSearch() {
+    searchOpen = !searchOpen;
+    if (!searchOpen) {
+      bookmarkQuery = "";
+      return;
+    }
+    await tick();
+    if (searchOpen) bookmarkSearchInput?.focus();
+  }
+
   async function copyBookmarks() {
     if (loading || bookmarks.length === 0 || !isCurrent(projectId)) return;
     const list = formatBookmarkList(bookmarks);
@@ -171,7 +185,14 @@
           onclick={copyBookmarks}
           disabled={loading}
           class="glass-btn-tonal rounded-full px-3 py-1 text-[12px] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-        >копировать список</button>
+        >{searchOpen && bookmarkQuery.trim() ? "копировать весь список" : "копировать список"}</button>
+        <button
+          type="button"
+          onclick={toggleBookmarkSearch}
+          aria-expanded={searchOpen}
+          aria-controls={searchOpen ? "bookmark-search" : undefined}
+          class="glass-btn-tonal rounded-full px-3 py-1 text-[12px] cursor-pointer"
+        >найти закладку</button>
       {/if}
       {#if utteranceStartMs !== null}
         <button
@@ -200,6 +221,22 @@
       >обновить</button>
     </div>
   {/if}
+  {#if searchOpen && bookmarks.length > 0}
+    <div id="bookmark-search" role="search" aria-label="поиск закладок" class="mt-2 flex flex-wrap items-center gap-2">
+      <input
+        type="search"
+        bind:this={bookmarkSearchInput}
+        bind:value={bookmarkQuery}
+        aria-label="подпись или таймкод закладки"
+        placeholder="подпись или таймкод"
+        class="glass-input min-w-32 flex-1 rounded-full px-3 py-1 text-[12px]"
+      />
+      <span role="status" class="text-[11px] text-[#9AA0A6]">
+        {visibleBookmarks.length === 0 ? "закладки не найдены" : `найдено: ${visibleBookmarks.length}`}
+      </span>
+    </div>
+  {/if}
+
   {#if editingPosition !== null}
     <form onsubmit={saveLabel} class="mt-2 flex flex-wrap items-center gap-1.5">
       <input
@@ -230,9 +267,9 @@
       {/if}
     </form>
   {/if}
-  {#if bookmarks.length > 0}
+  {#if visibleBookmarks.length > 0}
     <ul class="mt-2 flex max-h-20 flex-wrap gap-1.5 overflow-y-auto" aria-label="таймкоды закладок">
-      {#each bookmarks as bookmark (bookmark.positionMs)}
+      {#each visibleBookmarks as bookmark (bookmark.positionMs)}
         {@const position = bookmark.positionMs}
         {@const label = formatBookmarkTime(position)}
         <li class="flex items-center rounded-full border border-white/[0.10] bg-white/[0.045]">
