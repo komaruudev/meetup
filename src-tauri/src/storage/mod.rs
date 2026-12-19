@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::ai::{AiSettings, ProjectSummaryRecord};
-use crate::diarization::{DialogueSegment, TimedWord};
+use crate::diarization::{join_words, DialogueSegment, TimedWord};
 use crate::error::{AppResult, MeetupError};
 use crate::hardware::DevicePreference;
 use crate::vocabulary::{default_profiles, VocabEntry, VocabProfile};
@@ -146,6 +146,16 @@ pub struct Storage {
 pub struct ProjectBookmark {
     pub position_ms: i64,
     pub label: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimedWordCorrection {
+    pub segment_id: String,
+    pub expected_text: String,
+    pub word_index: usize,
+    pub expected_word: String,
+    pub replacement: String,
 }
 
 impl Storage {
@@ -777,6 +787,90 @@ impl Storage {
 
         Ok(DialogueSegment {
             id: segment_id.to_string(),
+            speaker_id,
+            start_ms,
+            end_ms,
+            text,
+            words,
+        })
+    }
+
+    /// Correct one timed word without changing its time or speaker assignment.
+    ///
+    /// # Errors
+    /// Returns an error if the requested word is stale, invalid, or has no timing data.
+    pub fn correct_timed_word(
+        &self,
+        project_id: &str,
+        correction: &TimedWordCorrection,
+    ) -> AppResult<DialogueSegment> {
+        let replacement = correction.replacement.trim();
+        if replacement.is_empty()
+            || replacement.chars().nth(80).is_some()
+            || replacement
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control())
+        {
+            return Err(MeetupError::InvalidInput(
+                "введите одно слово без пробелов, не длиннее 80 символов".to_string(),
+            ));
+        }
+
+        let mut conn = self.connect()?;
+        let transaction =
+            conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (id, speaker_id, start_ms, end_ms, words_json): (String, i32, i64, i64, String) =
+            transaction
+                .query_row(
+                    "SELECT id, speaker_id, start_ms, end_ms, words_json FROM segments
+                 WHERE id = ?1 AND project_id = ?2 AND text = ?3",
+                    params![correction.segment_id, project_id, correction.expected_text],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    MeetupError::InvalidInput("реплика изменилась или недоступна".to_string())
+                })?;
+
+        let mut words: Vec<TimedWord> = serde_json::from_str(&words_json)?;
+        if join_words(&words) != correction.expected_text {
+            return Err(MeetupError::InvalidInput(
+                "текст и таймкоды этой реплики не совпадают".to_string(),
+            ));
+        }
+        let word = words
+            .get_mut(correction.word_index)
+            .filter(|word| word.text == correction.expected_word)
+            .ok_or_else(|| {
+                MeetupError::InvalidInput("слово изменилось или недоступно".to_string())
+            })?;
+        replacement.clone_into(&mut word.text);
+        let text = join_words(&words);
+        let updated_words = serde_json::to_string(&words)?;
+
+        transaction.execute(
+            "UPDATE segments SET text = ?3, words_json = ?4 WHERE id = ?1 AND project_id = ?2",
+            params![correction.segment_id, project_id, text, updated_words],
+        )?;
+        transaction.execute(
+            "DELETE FROM segments_fts WHERE project_id = ?1 AND segment_id = ?2",
+            params![project_id, correction.segment_id],
+        )?;
+        transaction.execute(
+            "INSERT INTO segments_fts (project_id, segment_id, text) VALUES (?1, ?2, ?3)",
+            params![project_id, correction.segment_id, text],
+        )?;
+        transaction.commit()?;
+        Ok(DialogueSegment {
+            id,
             speaker_id,
             start_ms,
             end_ms,
@@ -1472,6 +1566,75 @@ mod tests {
             reopened.list_project_bookmarks(&second.id)?,
             [bookmark(12_345, None)]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn timed_word_correction_updates_transcript_and_search_atomically() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+        let storage = Storage::open(dir.path().join("test.db"), dir.path().join("models"))?;
+        let project = storage.create_project("test", "test.mp4", 10_000, None, None, None)?;
+        let words = [("Rust", 0, 100), ("Rust", 101, 200), ("!", 201, 202)]
+            .into_iter()
+            .map(|(text, start_ms, end_ms)| TimedWord {
+                text: text.to_string(),
+                start_ms,
+                end_ms,
+                speaker_id: 1,
+            })
+            .collect::<Vec<_>>();
+        let segment = DialogueSegment {
+            id: "segment".to_string(),
+            speaker_id: 1,
+            start_ms: 0,
+            end_ms: 202,
+            text: join_words(&words),
+            words,
+        };
+        storage.save_project_segments(&project.id, std::slice::from_ref(&segment))?;
+        let mut correction = TimedWordCorrection {
+            segment_id: "segment".to_string(),
+            expected_text: segment.text,
+            word_index: 1,
+            expected_word: "Rust".to_string(),
+            replacement: "ClickHouse".to_string(),
+        };
+        assert!(storage.correct_timed_word("wrong", &correction).is_err());
+        let updated = storage.correct_timed_word(&project.id, &correction)?;
+        assert_eq!(updated.text, "Rust ClickHouse!");
+        assert_eq!(updated.words[0].text, "Rust");
+        assert_eq!(updated.words[1].start_ms, 101);
+        assert_eq!(updated.words[1].speaker_id, 1);
+        assert!(storage
+            .correct_timed_word(&project.id, &correction)
+            .is_err());
+        assert_eq!(storage.search_transcripts("ClickHouse", 10)?.len(), 1);
+        assert_eq!(
+            storage
+                .get_project(&project.id)?
+                .map(|detail| detail.segments),
+            Some(vec![updated])
+        );
+
+        correction.expected_text = "Rust ClickHouse!".to_string();
+        correction.expected_word = "ClickHouse".to_string();
+        correction.replacement = "two words".to_string();
+        assert!(storage
+            .correct_timed_word(&project.id, &correction)
+            .is_err());
+        storage.connect()?.execute(
+            "UPDATE segments SET words_json = '[]' WHERE id = 'segment'",
+            [],
+        )?;
+        correction.replacement = "Tokio".to_string();
+        assert!(storage
+            .correct_timed_word(&project.id, &correction)
+            .is_err());
+        assert!(matches!(
+            storage.search_transcripts("Tokio", 10)?.as_slice(),
+            []
+        ));
+        assert_eq!(storage.search_transcripts("ClickHouse", 10)?.len(), 1);
         Ok(())
     }
 

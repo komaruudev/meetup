@@ -28,6 +28,13 @@
   let speakerCorrection = $state.raw<{ projectId: string; segmentId: string; from: number } | null>(null);
   let replacement = $state<number | null>(null);
   let savingCorrection = $state(false);
+  let wordEdit = $state.raw<{ projectId: string; segment: DialogueSegment } | null>(null);
+  let editWordIndex = $state(0);
+  let wordDraft = $state("");
+  let savingWord = $state(false);
+  let validWordDraft = $derived(
+    wordDraft.trim().length > 0 && !/\s/.test(wordDraft.trim()) && [...wordDraft.trim()].length <= 80,
+  );
   let replacementOptions = $derived(
     appStore.activeProject?.speakers.filter((speaker) => speaker.speakerId !== speakerCorrection?.from) ?? [],
   );
@@ -56,6 +63,7 @@
     if (overviewProject !== null && overviewProject !== projectId) overviewProject = null;
     if (speakerRename && speakerRename.projectId !== projectId) speakerRename = null;
     if (speakerCorrection && speakerCorrection.projectId !== projectId) speakerCorrection = null;
+    if (wordEdit && wordEdit.projectId !== projectId) wordEdit = null;
   });
 
   function selectSpeaker(value: string) {
@@ -182,6 +190,7 @@
     const id = appStore.activeProject?.summary.id;
     if (!id) return;
     speakerCorrection = null;
+    wordEdit = null;
     speakerRename = { projectId: id, speakerId };
     speakerDraft = appStore.speakerNameMap.get(speakerId) ?? `спикер ${speakerId}`;
   }
@@ -201,6 +210,7 @@
   function startSpeakerCorrection(segment: DialogueSegment) {
     if (!projectId || !canCorrectSpeaker(segment.speakerId)) return;
     speakerRename = null;
+    wordEdit = null;
     speakerCorrection = { projectId, segmentId: segment.id, from: segment.speakerId };
     replacement = null;
   }
@@ -218,6 +228,41 @@
       if (saved && speakerCorrection === correction) speakerCorrection = null;
     } finally {
       savingCorrection = false;
+    }
+  }
+
+  function startWordEdit(segment: DialogueSegment) {
+    if (!projectId || appStore.pipeline.active || savingWord || segment.words.length === 0) return;
+    speakerRename = null;
+    speakerCorrection = null;
+    wordEdit = { projectId, segment };
+    chooseWord(0);
+  }
+
+  function chooseWord(index: number) {
+    editWordIndex = index;
+    wordDraft = wordEdit?.segment.words[index]?.text ?? "";
+  }
+
+  async function saveWord(event: SubmitEvent) {
+    event.preventDefault();
+    const edit = wordEdit;
+    const word = edit?.segment.words[editWordIndex];
+    if (!edit || !word || edit.projectId !== projectId ||
+        !validWordDraft || savingWord || appStore.pipeline.active) return;
+
+    savingWord = true;
+    try {
+      const saved = await appStore.correctTimedWord(edit.projectId, {
+        segmentId: edit.segment.id,
+        expectedText: edit.segment.text,
+        wordIndex: editWordIndex,
+        expectedWord: word.text,
+        replacement: wordDraft.trim(),
+      });
+      if (saved && wordEdit === edit) wordEdit = null;
+    } finally {
+      savingWord = false;
     }
   }
 
@@ -543,6 +588,34 @@
       {/key}
     {/if}
 
+    {#if wordEdit && wordEdit.projectId === projectId}
+      <form onsubmit={saveWord} class="shrink-0 flex flex-wrap items-center gap-2 border-b border-white/[0.08] px-4 py-2">
+        <select
+          value={editWordIndex}
+          onchange={(event) => chooseWord(Number(event.currentTarget.value))}
+          disabled={savingWord || appStore.pipeline.active}
+          aria-label="слово для исправления"
+          class="glass-input max-w-40 rounded-full px-3 py-1 text-[12px]"
+        >
+          {#each wordEdit.segment.words as word, index (index)}
+            <option value={index}>{index + 1} · {word.text}</option>
+          {/each}
+        </select>
+        <input
+          type="text"
+          bind:value={wordDraft}
+          aria-label="исправленное слово"
+          aria-invalid={!validWordDraft}
+          disabled={savingWord || appStore.pipeline.active}
+          maxlength="160"
+          class="glass-input min-w-32 flex-1 rounded-full px-3 py-1 text-[12px]"
+        />
+        <button type="submit" disabled={!validWordDraft || savingWord || appStore.pipeline.active} class="glass-btn-tonal rounded-full px-3 py-1 text-[12px] disabled:opacity-40">сохранить</button>
+        <button type="button" onclick={() => (wordEdit = null)} class="px-2 py-1 text-[12px] text-[#9AA0A6]">закрыть</button>
+        <p class="basis-full text-[11px] text-[#9AA0A6]">одно слово без пробелов, таймкод и спикер сохраняются</p>
+      </form>
+    {/if}
+
     {#if speakerCorrection && speakerCorrection.projectId === projectId}
       <form onsubmit={saveSpeakerCorrection} class="shrink-0 flex flex-wrap items-center gap-2 border-b border-white/[0.08] px-4 py-2">
         <label for="replacement-speaker" class="text-[12px] text-[#9AA0A6]">
@@ -684,6 +757,18 @@
                   >
                     <svg class="h-3.5 w-3.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                       <path d="M4.25 4.5h5.5a3 3 0 0 1 3 3v1M4.25 4.5l2-2m-2 2 2 2M11.75 11.5h-5.5a3 3 0 0 1-3-3v-1m8.5 4-2-2m2 2-2 2" />
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    onclick={() => startWordEdit(seg)}
+                    disabled={seg.words.length === 0 || savingWord || appStore.pipeline.active}
+                    title="исправить слово"
+                    aria-label="исправить слово"
+                    class="flex h-7 w-7 items-center justify-center rounded-full text-[#9AA0A6] hover:text-[#A8C7FA] hover:bg-white/[0.06] disabled:opacity-35 calm-transition cursor-pointer"
+                  >
+                    <svg class="h-3.5 w-3.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="m3 10.75-0.5 2.75 2.75-0.5L13 5.25a1.6 1.6 0 0 0-2.25-2.25L3 10.75Zm6.5-6.5 2.25 2.25" />
                     </svg>
                   </button>
                   <button

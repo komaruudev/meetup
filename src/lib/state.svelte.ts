@@ -20,6 +20,7 @@ import type {
   SpeakerMeta,
   SummaryEvent,
   SummaryExportFormat,
+  TimedWordCorrection,
   TranscribeEvent,
   VocabProfile,
 } from "./types";
@@ -362,10 +363,35 @@ export class MeetupStore {
       const updated = await api.reassignSegmentSpeaker(projectId, segmentId, expectedSpeakerId, speakerId);
       const project = this.activeProject;
       if (project?.summary.id !== projectId) return false;
-      const index = project.segments.findIndex((segment) => segment.id === segmentId);
-      if (index >= 0 && project.segments[index].speakerId === expectedSpeakerId) {
-        project.segments[index] = updated;
+      const segment = project.segments.find((candidate) => candidate.id === segmentId);
+      if (segment?.speakerId === expectedSpeakerId) {
+        segment.speakerId = updated.speakerId;
+        for (const word of segment.words) word.speakerId = updated.speakerId;
         this.showToast("спикер реплики изменён", "success");
+      }
+      return true;
+    } catch (error) {
+      if (this.activeProject?.summary.id === projectId) {
+        this.showToast(api.extractErrorMessage(error), "error");
+      }
+      return false;
+    }
+  }
+
+  async correctTimedWord(projectId: string, correction: TimedWordCorrection): Promise<boolean> {
+    if (this.activeProject?.summary.id !== projectId || this.pipeline.active) return false;
+    try {
+      const updated = await api.correctTimedWord(projectId, correction);
+      const project = this.activeProject;
+      if (project?.summary.id !== projectId) return false;
+      const segment = project.segments.find((candidate) => candidate.id === updated.id);
+      if (segment?.text === correction.expectedText) {
+        // This edit only changes text; keep newer speaker assignments in memory.
+        segment.text = updated.text;
+        if (segment.words[correction.wordIndex]) {
+          segment.words[correction.wordIndex].text = correction.replacement.trim();
+        }
+        this.showToast("слово исправлено", "success");
       }
       return true;
     } catch (error) {

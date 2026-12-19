@@ -24,6 +24,7 @@ import type {
   SearchHit,
   SummaryEvent,
   SummaryExportFormat,
+  TimedWordCorrection,
   TranscribeEvent,
   VocabEntry,
   VocabProfile,
@@ -132,6 +133,13 @@ export async function reassignSegmentSpeaker(
   return invoke<DialogueSegment>("reassign_segment_speaker", {
     projectId, segmentId, expectedSpeakerId, speakerId,
   });
+}
+
+export async function correctTimedWord(
+  projectId: string,
+  correction: TimedWordCorrection,
+): Promise<DialogueSegment> {
+  return invoke<DialogueSegment>("correct_timed_word", { projectId, correction });
 }
 
 export async function searchTranscripts(query: string): Promise<SearchHit[]> {

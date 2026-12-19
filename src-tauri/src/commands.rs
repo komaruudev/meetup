@@ -31,6 +31,7 @@ use crate::models::gguf::ModelRole;
 use crate::models::{self, CatalogModel, ScannedModel};
 use crate::storage::{
     AppSettings, ProjectBookmark, ProjectDetail, ProjectSummary, SearchHit, Storage,
+    TimedWordCorrection,
 };
 use crate::vocabulary::{self, VocabEntry, VocabProfile};
 
@@ -442,6 +443,19 @@ pub async fn reassign_segment_speaker(
     .await
     .map_err(|e| CommandError::new("runtime", e.to_string()))?
     .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn correct_timed_word(
+    state: State<'_, AppState>,
+    project_id: String,
+    correction: TimedWordCorrection,
+) -> CmdResult<DialogueSegment> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || storage.correct_timed_word(&project_id, &correction))
+        .await
+        .map_err(|e| CommandError::new("runtime", e.to_string()))?
+        .map_err(CommandError::from)
 }
 
 #[tauri::command]

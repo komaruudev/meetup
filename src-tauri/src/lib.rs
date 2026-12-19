@@ -111,6 +111,7 @@ pub fn run() {
             commands::label_project_bookmark,
             commands::rename_speaker,
             commands::reassign_segment_speaker,
+            commands::correct_timed_word,
             commands::search_transcripts,
             commands::list_vocab_profiles,
             commands::upsert_vocab_profile,

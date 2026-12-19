@@ -138,6 +138,14 @@ export interface TimedWord {
   speakerId: number;
 }
 
+export interface TimedWordCorrection {
+  segmentId: string;
+  expectedText: string;
+  wordIndex: number;
+  expectedWord: string;
+  replacement: string;
+}
+
 export interface DialogueSegment {
   id: string;
   speakerId: number;
