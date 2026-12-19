@@ -21,8 +21,8 @@ use crate::engine::{
 };
 use crate::error::{AppResult, CmdResult, CommandError, MeetupError};
 use crate::export::{
-    export_project, export_summary_text, render_multipass_bundle, write_multipass_bundle,
-    ExportFormat, SummaryExportFormat,
+    export_project, export_speaker_txt, export_summary_text, render_multipass_bundle,
+    write_multipass_bundle, ExportFormat, SummaryExportFormat,
 };
 use crate::hardware::{self, HardwareSummary};
 use crate::media::{self, FfmpegStatus};
@@ -507,7 +507,14 @@ pub async fn export_transcript(
     project_id: String,
     format: ExportFormat,
     dest_path: String,
+    speaker_id: Option<i32>,
 ) -> CmdResult<()> {
+    if speaker_id.is_some() && format != ExportFormat::Txt {
+        return Err(CommandError::new(
+            "invalid_input",
+            "отдельные реплики спикера можно сохранить в TXT",
+        ));
+    }
     let storage = state.storage.clone();
     let detail = tokio::task::spawn_blocking(move || storage.get_project(&project_id))
         .await
@@ -515,7 +522,11 @@ pub async fn export_transcript(
         .map_err(CommandError::from)?
         .ok_or_else(|| CommandError::new("not_found", "проект не найден"))?;
 
-    let rendered = export_project(&detail, format).map_err(CommandError::from)?;
+    let rendered = match speaker_id {
+        Some(id) => export_speaker_txt(detail, id),
+        None => export_project(&detail, format),
+    }
+    .map_err(CommandError::from)?;
     tokio::fs::write(&dest_path, rendered)
         .await
         .map_err(MeetupError::from)

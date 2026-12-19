@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::diarization::DialogueSegment;
-use crate::error::AppResult;
+use crate::error::{AppResult, MeetupError};
 use crate::storage::{ProjectDetail, SpeakerMeta, TranscriptPass};
 use crate::vocabulary::VocabEntry;
 
@@ -52,6 +52,22 @@ pub fn export_project(detail: &ProjectDetail, format: ExportFormat) -> AppResult
         )),
         ExportFormat::Json => Ok(serde_json::to_string_pretty(detail)?),
     }
+}
+
+/// Export saved TXT dialogue for just one speaker, preserving its original timecodes.
+///
+/// # Errors
+/// Returns an error if the requested speaker has no saved dialogue.
+pub fn export_speaker_txt(mut detail: ProjectDetail, speaker_id: i32) -> AppResult<String> {
+    detail
+        .segments
+        .retain(|segment| segment.speaker_id == speaker_id);
+    if detail.segments.is_empty() {
+        return Err(MeetupError::InvalidInput(
+            "у выбранного спикера нет сохранённых реплик".to_string(),
+        ));
+    }
+    export_project(&detail, ExportFormat::Txt)
 }
 
 /// Sanitize a meetup title into a safe cross-platform file stem for `<meetup_name>.multipass.md`.
@@ -491,6 +507,45 @@ mod tests {
 
         let json = export_project(&detail, ExportFormat::Json)?;
         assert!(json.contains("Kubernetes"));
+        Ok(())
+    }
+
+    #[test]
+    fn speaker_txt_exports_only_the_selected_id() -> AppResult<()> {
+        let mut detail = sample_detail();
+        detail.speakers[0].display_name = "Participant".to_string();
+        detail.speakers.push(SpeakerMeta {
+            speaker_id: 2,
+            display_name: "Participant".to_string(),
+            color_index: 1,
+        });
+        detail.segments.push(DialogueSegment {
+            id: "s2".to_string(),
+            speaker_id: 2,
+            start_ms: 5_000,
+            end_ms: 6_000,
+            text: "not the same speaker".to_string(),
+            words: vec![],
+        });
+        detail.segments.push(DialogueSegment {
+            id: "s3".to_string(),
+            speaker_id: 1,
+            start_ms: 7_000,
+            end_ms: 8_000,
+            text: "Rust\nClickHouse".to_string(),
+            words: vec![],
+        });
+
+        let complete = export_project(&detail, ExportFormat::Txt)?;
+        assert!(complete.contains("not the same speaker"));
+        let filtered = export_speaker_txt(detail, 1)?;
+        assert!(filtered.starts_with("[00:01] Participant: "));
+        assert!(filtered.ends_with("[00:07] Participant: Rust\nClickHouse\n"));
+        assert!(!filtered.contains("not the same speaker"));
+        assert!(matches!(
+            export_speaker_txt(sample_detail(), 2),
+            Err(MeetupError::InvalidInput(_))
+        ));
         Ok(())
     }
 

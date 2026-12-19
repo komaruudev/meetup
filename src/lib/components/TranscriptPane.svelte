@@ -292,7 +292,7 @@
           автоскролл
         </button>
 
-        <ExportMenu />
+        <ExportMenu speakerId={selectedSpeakerId} />
       </div>
     {:else}
       <div class="flex items-center gap-2">

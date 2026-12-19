@@ -3,7 +3,12 @@
   import { appStore } from "../state.svelte";
   import type { ExportFormat } from "../types";
 
+  let { speakerId = null }: { speakerId?: number | null } = $props();
   let open = $state(false);
+  let canExportSpeaker = $derived(
+    speakerId !== null && !appStore.pipeline.active &&
+    appStore.activeProject?.segments.some((segment) => segment.speakerId === speakerId),
+  );
   let exporting = $state(false);
 
   const formats: { id: ExportFormat; label: string; hint: string }[] = [
@@ -14,14 +19,19 @@
     { id: "json", label: "JSON", hint: "полные данные и слова" },
   ];
 
-  async function handleExport(fmt: ExportFormat) {
-    if (!appStore.activeProject) return;
+  async function handleExport(fmt: ExportFormat, onlySpeakerId?: number) {
+    const project = appStore.activeProject?.summary;
+    if (!project || exporting || (onlySpeakerId !== undefined && !canExportSpeaker)) return;
+    const { id, title } = project;
+    const exportTitle = onlySpeakerId === undefined
+      ? title
+      : `${title} — ${appStore.speakerNameMap.get(onlySpeakerId) ?? `спикер ${onlySpeakerId}`}`;
     open = false;
     exporting = true;
     try {
-      const dest = await pickExportDestination(appStore.activeProject.summary.title, fmt);
+      const dest = await pickExportDestination(exportTitle, fmt);
       if (!dest) return;
-      await exportTranscript(appStore.activeProject.summary.id, fmt, dest);
+      await exportTranscript(id, fmt, dest, onlySpeakerId);
       appStore.showToast(`сохранено в ${fmt.toUpperCase()}`, "success");
     } catch (err) {
       appStore.showToast(extractErrorMessage(err), "error");
@@ -85,6 +95,19 @@
           <span class="font-mono-tabular text-[11px] text-[#A8C7FA]">{fmt.label}</span>
         </button>
       {/each}
+
+      {#if canExportSpeaker && speakerId !== null}
+        <div class="my-1 border-t border-white/[0.08]"></div>
+        <button
+          type="button"
+          onclick={() => speakerId !== null && handleExport("txt", speakerId)}
+          title="все сохранённые реплики выбранного спикера, независимо от текстового поиска"
+          class="w-full rounded-[12px] px-3 py-2 text-left hover:bg-white/[0.08] calm-transition flex items-center justify-between gap-2 cursor-pointer"
+        >
+          <span class="text-[12px] text-[#E8EAED]">все реплики выбранного спикера</span>
+          <span class="font-mono-tabular text-[11px] text-[#A8C7FA]">TXT</span>
+        </button>
+      {/if}
 
       {#if appStore.completedPassCount > 1}
         <div class="my-1 border-t border-white/[0.08]"></div>

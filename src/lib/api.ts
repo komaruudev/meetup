@@ -141,8 +141,9 @@ export async function exportTranscript(
   projectId: string,
   format: ExportFormat,
   destPath: string,
+  speakerId?: number,
 ): Promise<void> {
-  return invoke<void>("export_transcript", { projectId, format, destPath });
+  return invoke<void>("export_transcript", { projectId, format, destPath, speakerId });
 }
 
 export async function startTranscription(
