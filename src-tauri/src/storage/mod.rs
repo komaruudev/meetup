@@ -206,6 +206,12 @@ impl Storage {
                 updated_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS project_playback_positions (
+                project_id TEXT PRIMARY KEY NOT NULL,
+                position_ms INTEGER NOT NULL CHECK (position_ms > 0),
+                FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+            );
+
             CREATE TABLE IF NOT EXISTS project_pins (
                 project_id TEXT PRIMARY KEY NOT NULL,
                 FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
@@ -909,6 +915,47 @@ impl Storage {
         Ok(())
     }
 
+    /// Read a recording's last saved playback position.
+    ///
+    /// # Errors
+    /// Returns an error if the database cannot read the position.
+    pub fn get_playback_position(&self, project_id: &str) -> AppResult<Option<i64>> {
+        Ok(self
+            .connect()?
+            .query_row(
+                "SELECT position_ms FROM project_playback_positions WHERE project_id = ?1",
+                params![project_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Save a playback position, or remove it when playback has reached the end.
+    ///
+    /// # Errors
+    /// Returns an error if the position is negative or the database write fails.
+    pub fn save_playback_position(&self, project_id: &str, position_ms: i64) -> AppResult<()> {
+        if position_ms < 0 {
+            return Err(MeetupError::InvalidInput(
+                "некорректная позиция воспроизведения".to_string(),
+            ));
+        }
+        let conn = self.connect()?;
+        if position_ms == 0 {
+            conn.execute(
+                "DELETE FROM project_playback_positions WHERE project_id = ?1",
+                params![project_id],
+            )?;
+        } else {
+            conn.execute(
+                "INSERT INTO project_playback_positions (project_id, position_ms) VALUES (?1, ?2)
+                 ON CONFLICT (project_id) DO UPDATE SET position_ms = excluded.position_ms",
+                params![project_id, position_ms],
+            )?;
+        }
+        Ok(())
+    }
+
     /// List the IDs of projects pinned in the recent projects drawer.
     ///
     /// # Errors
@@ -1409,6 +1456,41 @@ fn sanitize_fts_query(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_position_persists_without_affecting_other_projects_or_recency() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("test.db");
+        let models = dir.path().join("models");
+        let storage = Storage::open(&db_path, &models)?;
+        let first = storage.create_project("first", "first.mp4", 90_000, None, None, None)?;
+        let second = storage.create_project("second", "second.mp4", 90_000, None, None, None)?;
+        storage.connect()?.execute(
+            "UPDATE projects SET updated_at = 1 WHERE id = ?1",
+            params![first.id],
+        )?;
+        assert_eq!(storage.get_playback_position(&first.id)?, None);
+        storage.save_playback_position(&first.id, 12_345)?;
+        storage.save_playback_position(&first.id, 35_678)?;
+        assert!(storage.save_playback_position(&first.id, -1).is_err());
+        assert!(storage.save_playback_position("missing", 12_345).is_err());
+
+        let reopened = Storage::open(&db_path, &models)?;
+        assert_eq!(reopened.get_playback_position(&first.id)?, Some(35_678));
+        assert_eq!(reopened.get_playback_position(&second.id)?, None);
+        let recency: i64 = reopened.connect()?.query_row(
+            "SELECT updated_at FROM projects WHERE id = ?1",
+            params![first.id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(recency, 1);
+        reopened.save_playback_position(&first.id, 0)?;
+        assert_eq!(reopened.get_playback_position(&first.id)?, None);
+        reopened.save_playback_position(&first.id, 45_678)?;
+        reopened.delete_project(&first.id)?;
+        assert_eq!(reopened.get_playback_position(&first.id)?, None);
+        Ok(())
+    }
 
     #[test]
     fn project_pins_persist_without_affecting_recency() -> AppResult<()> {

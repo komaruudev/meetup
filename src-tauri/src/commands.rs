@@ -347,6 +347,31 @@ pub async fn delete_project(state: State<'_, AppState>, project_id: String) -> C
 }
 
 #[tauri::command]
+pub async fn get_playback_position(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> CmdResult<Option<i64>> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || storage.get_playback_position(&project_id))
+        .await
+        .map_err(|e| CommandError::new("runtime", e.to_string()))?
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn save_playback_position(
+    state: State<'_, AppState>,
+    project_id: String,
+    position_ms: i64,
+) -> CmdResult<()> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || storage.save_playback_position(&project_id, position_ms))
+        .await
+        .map_err(|e| CommandError::new("runtime", e.to_string()))?
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
 pub async fn list_project_pins(state: State<'_, AppState>) -> CmdResult<Vec<String>> {
     let storage = state.storage.clone();
     tokio::task::spawn_blocking(move || storage.list_project_pins())

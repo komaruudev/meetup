@@ -88,6 +88,14 @@ export async function deleteProject(projectId: string): Promise<void> {
   return invoke<void>("delete_project", { projectId });
 }
 
+export async function getPlaybackPosition(projectId: string): Promise<number | null> {
+  return invoke<number | null>("get_playback_position", { projectId });
+}
+
+export async function savePlaybackPosition(projectId: string, positionMs: number): Promise<void> {
+  return invoke<void>("save_playback_position", { projectId, positionMs });
+}
+
 export async function listProjectPins(): Promise<string[]> {
   return invoke<string[]>("list_project_pins");
 }

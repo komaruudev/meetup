@@ -2,6 +2,7 @@
   import { tick } from "svelte";
   import { mediaAssetUrl } from "../api";
   import { formatTimestamp, mediaExtension, parseTimestampToMs, speakerTheme } from "../format";
+  import { readPlaybackProgress, recordPlaybackProgress } from "../playback-progress";
   import { appStore } from "../state.svelte";
 
   let videoEl = $state<HTMLVideoElement | null>(null);
@@ -12,6 +13,10 @@
   let isAudioOnlyExt = $state(false);
   let hasVisualTrack = $state(true);
   let mediaLoadFailed = $state(false);
+  let savedPosition = $state<number | null>(null);
+  let resumeDismissed = $state(false);
+  let latestSample: { key: string; projectId: string; positionMs: number } | null = null;
+  let lastSavedSample: { key: string; at: number; positionMs: number } | null = null;
   let jumpProjectId = $state<string | null>(null);
   let jumpText = $state("");
   let jumpError = $state("");
@@ -46,15 +51,43 @@
 
   let mediaKey = $derived(JSON.stringify([appStore.activeProject?.summary.id, mediaSrc]));
 
-  function isCurrentVideo(element: HTMLVideoElement): boolean {
-    return videoEl === element && element.dataset.mediaKey === mediaKey;
-  }
-
   let activeLoop = $derived(
     appStore.segmentLoop?.projectId === appStore.activeProject?.summary.id
       ? appStore.segmentLoop
       : null,
   );
+
+  let canResume = $derived(
+    mediaReady && !mediaLoadFailed && !resumeDismissed && !appStore.isPlaying &&
+    appStore.currentTimeMs === 0 && appStore.seekRequestMs === null && activeLoop === null &&
+    savedPosition !== null && savedPosition >= 5000 && savedPosition < appStore.durationMs - 1000,
+  );
+
+  $effect(() => {
+    const id = appStore.activeProject?.summary.id;
+    const source = mediaKey;
+    if (!videoEl) return;
+    latestSample = null;
+    lastSavedSample = null;
+    savedPosition = null;
+    resumeDismissed = false;
+    if (!id) return;
+    let active = true;
+    void readPlaybackProgress(id).then((position) => {
+      if (active && source === mediaKey && Number.isSafeInteger(position)) savedPosition = position;
+    }).catch(() => undefined);
+    return () => { active = false; };
+  });
+
+  function resumePlayback() {
+    if (!canResume || savedPosition === null) return;
+    resumeDismissed = true;
+    appStore.requestSeek(savedPosition);
+  }
+
+  function isCurrentVideo(element: HTMLVideoElement): boolean {
+    return videoEl === element && element.dataset.mediaKey === mediaKey;
+  }
 
   let fileExtBadge = $derived.by(() => {
     const ext = mediaExtension(appStore.activeProject?.summary.mediaPath ?? "");
@@ -141,6 +174,7 @@
   $effect(() => {
     const targetMs = appStore.seekRequestMs;
     if (targetMs !== null && videoEl && mediaReady) {
+      latestSample = null;
       videoEl.currentTime = targetMs / 1000;
       appStore.clearSeekRequest();
     }
@@ -203,14 +237,43 @@
       appStore.currentTimeMs = activeLoop.startMs;
     } else {
       appStore.currentTimeMs = timeMs;
+      if (!element.paused && !element.seeking && !activeLoop) samplePosition(timeMs);
     }
+  }
+
+  function samplePosition(positionMs: number) {
+    const id = appStore.activeProject?.summary.id;
+    if (!id || !Number.isSafeInteger(positionMs) || positionMs < 5000 ||
+        positionMs >= appStore.durationMs - 1000) return;
+    latestSample = { key: mediaKey, projectId: id, positionMs };
+    const previous = lastSavedSample;
+    if (!previous || previous.key !== mediaKey || performance.now() - previous.at >= 5000) {
+      flushSample();
+    }
+  }
+
+  function flushSample() {
+    const sample = latestSample;
+    if (!sample || sample.key !== mediaKey || activeLoop) return;
+    if (lastSavedSample?.key === sample.key && lastSavedSample.positionMs === sample.positionMs) return;
+    recordPlaybackProgress(sample.projectId, sample.positionMs);
+    lastSavedSample = { key: sample.key, at: performance.now(), positionMs: sample.positionMs };
   }
 
   function handleEnded(element: HTMLVideoElement) {
     if (!isCurrentVideo(element)) return;
     appStore.isPlaying = false;
     const loop = activeLoop;
-    if (!loop || !mediaReady || appStore.seekRequestMs !== null) return;
+    if (!loop) {
+      if (latestSample?.key === mediaKey && appStore.seekRequestMs === null) {
+        recordPlaybackProgress(latestSample.projectId, 0);
+        latestSample = null;
+        lastSavedSample = null;
+        savedPosition = null;
+      }
+      return;
+    }
+    if (!mediaReady || appStore.seekRequestMs !== null) return;
     if (loop.startMs >= element.duration * 1000) {
       appStore.clearSegmentLoop();
       return;
@@ -248,7 +311,10 @@
   }
 
   function handlePlaybackState(element: HTMLVideoElement, playing: boolean) {
-    if (isCurrentVideo(element)) appStore.isPlaying = playing;
+    if (!isCurrentVideo(element)) return;
+    appStore.isPlaying = playing;
+    if (playing) resumeDismissed = true;
+    else if (!element.seeking && appStore.seekRequestMs === null) flushSample();
   }
 
   function handleVolumeInput(ev: Event) {
@@ -537,6 +603,11 @@
             />
           </div>
         </div>
+        {#if canResume && savedPosition !== null}
+          <button type="button" onclick={resumePlayback} class="glass-btn-tonal self-start rounded-full px-3 py-1 text-[12px] cursor-pointer">
+            продолжить с <span class="font-mono-tabular">{formatTimestamp(savedPosition)}</span>
+          </button>
+        {/if}
         {#if activeLoop}
           <div class="flex flex-wrap items-center justify-between gap-1.5 px-2 text-[12px] text-[#A8C7FA]">
             <span>повтор реплики <span class="font-mono-tabular">{formatTimestamp(activeLoop.startMs)}–{formatTimestamp(activeLoop.endMs)}</span></span>
