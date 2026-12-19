@@ -17,16 +17,42 @@
   let renamingSpeakerId = $state<number | null>(null);
   let speakerDraft = $state("");
 
+  let projectId = $derived(appStore.activeProject?.summary.id);
   let segments = $derived(appStore.activeProject?.segments ?? []);
+  let speakerSelection = $state.raw<{ projectId: string; speakerId: number } | null>(null);
+  let speakerIds = $derived.by(() => {
+    const ids = new Set<number>();
+    for (const segment of segments) ids.add(segment.speakerId);
+    return [...ids].sort((a, b) => a - b);
+  });
+  let selectedSpeakerId = $derived(
+    speakerSelection && speakerSelection.projectId === projectId &&
+    speakerIds.includes(speakerSelection.speakerId) && speakerIds.length > 1
+      ? speakerSelection.speakerId
+      : null,
+  );
+  let normalizedSearch = $derived(appStore.searchQuery.trim().toLowerCase());
+
+  $effect.pre(() => {
+    if (speakerSelection && selectedSpeakerId === null) speakerSelection = null;
+  });
+
+  function selectSpeaker(value: string) {
+    speakerSelection = value === "" || !projectId
+      ? null
+      : { projectId, speakerId: Number(value) };
+  }
   let hasSegments = $derived(segments.length > 0);
   let hasExtraPasses = $derived((appStore.activeProject?.passes.length ?? 0) > 0);
   let canRunPasses = $derived(hasSegments && !appStore.pipeline.active);
 
   let filteredSegments = $derived.by(() => {
-    const q = appStore.searchQuery.trim().toLowerCase();
-    if (!q) return segments;
+    const q = normalizedSearch;
+    const id = selectedSpeakerId;
+    if (!q && id === null) return segments;
     return segments.filter((seg) => {
-      if (seg.text.toLowerCase().includes(q)) return true;
+      if (id !== null && seg.speakerId !== id) return false;
+      if (!q || seg.text.toLowerCase().includes(q)) return true;
       const spkName = (
         appStore.speakerNameMap.get(seg.speakerId) ?? `спикер ${seg.speakerId}`
       ).toLowerCase();
@@ -74,6 +100,15 @@
 
   // Gentle auto-scroll to active segment during playback
   let lastAutoScrolledIdx = -1;
+  let previousFilter = "";
+  $effect.pre(() => {
+    const nextFilter = JSON.stringify([projectId, normalizedSearch, selectedSpeakerId]);
+    if (previousFilter === nextFilter) return;
+    previousFilter = nextFilter;
+    lastAutoScrolledIdx = -1;
+    scrollTop = 0;
+    if (scrollEl) scrollEl.scrollTop = 0;
+  });
   $effect(() => {
     if (
       appStore.rightPaneView !== "transcript" ||
@@ -197,7 +232,7 @@
 
     <!-- Contextual right controls -->
     {#if appStore.rightPaneView === "transcript"}
-      <div class="flex items-center gap-2 flex-1 justify-end min-w-[220px]">
+      <div class="flex flex-wrap items-center gap-2 flex-1 justify-end min-w-[220px]">
         <div class="relative flex-1 max-w-[260px] min-w-[130px]">
           <svg
             class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[#9AA0A6]"
@@ -228,6 +263,22 @@
             </button>
           {/if}
         </div>
+
+        {#if speakerIds.length > 1}
+          <select
+            value={selectedSpeakerId ?? ""}
+            onchange={(event) => selectSpeaker(event.currentTarget.value)}
+            aria-label="фильтр по спикеру"
+            class="glass-input max-w-[152px] rounded-full px-2.5 py-1.5 text-[12px] cursor-pointer"
+          >
+            <option value="">все спикеры</option>
+            {#each speakerIds as id (id)}
+              {@const label = speakerLabel(id)}
+              {@const duplicate = speakerIds.some((other) => other !== id && speakerLabel(other) === label)}
+              <option value={id}>{duplicate ? `${label} · ${id}` : label}</option>
+            {/each}
+          </select>
+        {/if}
 
         <button
           type="button"
@@ -419,10 +470,10 @@
             <p class="text-[13px] text-[#9AA0A6] mt-1.5 max-w-[40ch] leading-relaxed">
               сегменты появятся здесь по мере обработки — можно уже смотреть видео слева
             </p>
-          {:else if appStore.searchQuery}
+          {:else if normalizedSearch || selectedSpeakerId !== null}
             <p class="font-display text-[15px] text-[#E8EAED]">совпадений не найдено</p>
             <p class="text-[13px] text-[#9AA0A6] mt-1">
-              попробуйте изменить запрос или сбросить фильтр
+              измените запрос или выберите другого спикера
             </p>
           {:else}
             <p class="text-[14px] text-[#9AA0A6]">расшифровка пока пуста</p>
