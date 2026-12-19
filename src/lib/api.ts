@@ -84,6 +84,13 @@ export async function renameProject(projectId: string, title: string): Promise<v
   return invoke<void>("rename_project", { projectId, title });
 }
 
+export async function checkProjectRecording(
+  projectId: string,
+  expectedPath: string,
+): Promise<boolean | null> {
+  return invoke<boolean | null>("check_project_recording", { projectId, expectedPath });
+}
+
 export async function relinkProjectMedia(
   projectId: string,
   expectedPath: string,

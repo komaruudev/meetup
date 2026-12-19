@@ -1,6 +1,6 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import { mediaAssetUrl } from "../api";
+  import { checkProjectRecording, mediaAssetUrl } from "../api";
   import { formatTimestamp, mediaExtension, parseTimestampToMs, speakerTheme } from "../format";
   import { readPlaybackProgress, recordPlaybackProgress } from "../playback-progress";
   import { appStore } from "../state.svelte";
@@ -14,6 +14,9 @@
   let hasVisualTrack = $state(true);
   let mediaLoadFailed = $state(false);
   let pickingRecording = $state(false);
+  let mediaErrorCode = $state<number | null>(null);
+  let recordingCheck = $state<"found" | "unavailable" | "error" | null>(null);
+  let checkingRecording = $state(false);
   let mediaRevision = $state(0);
   let savedPosition = $state<number | null>(null);
   let resumeDismissed = $state(false);
@@ -69,6 +72,8 @@
     const id = appStore.activeProject?.summary.id;
     const source = mediaKey;
     if (!videoEl) return;
+    recordingCheck = null;
+    checkingRecording = false;
     latestSample = null;
     lastSavedSample = null;
     savedPosition = null;
@@ -304,6 +309,44 @@
     }
   }
 
+  function mediaErrorHint(code: number | null): string {
+    switch (code) {
+      case 1: return "загрузка записи прервана";
+      case 2: return "не удалось прочитать запись";
+      case 3: return "плеер не смог декодировать запись";
+      case 4: return "источник недоступен или формат не поддерживается плеером";
+      default: return "плеер не смог открыть запись";
+    }
+  }
+
+  async function checkRecording() {
+    const element = videoEl;
+    const project = appStore.activeProject?.summary;
+    if (!element || !project || !mediaLoadFailed || checkingRecording) return;
+    checkingRecording = true;
+    recordingCheck = null;
+    try {
+      const result = await checkProjectRecording(project.id, project.mediaPath);
+      if (isCurrentVideo(element) && mediaLoadFailed && result !== null) {
+        recordingCheck = result ? "found" : "unavailable";
+      }
+    } catch {
+      if (isCurrentVideo(element) && mediaLoadFailed) recordingCheck = "error";
+    } finally {
+      if (isCurrentVideo(element)) checkingRecording = false;
+    }
+  }
+
+  function retryRecording() {
+    if (!mediaLoadFailed) return;
+    const position = appStore.currentTimeMs;
+    appStore.isPlaying = false;
+    mediaLoadFailed = false;
+    mediaErrorCode = null;
+    mediaRevision += 1;
+    if (Number.isFinite(position) && position > 0) appStore.requestSeek(position);
+  }
+
   async function pickRelocatedRecording() {
     const project = appStore.activeProject?.summary;
     if (!project || pickingRecording || appStore.pipeline.active) return;
@@ -314,6 +357,7 @@
       const current = appStore.activeProject?.summary;
       if (restored && current?.id === id && current.mediaPath === mediaPath) {
         mediaLoadFailed = false;
+        mediaErrorCode = null;
         mediaRevision += 1;
       }
     } finally {
@@ -324,6 +368,7 @@
   function handleMediaError(element: HTMLVideoElement) {
     if (!isCurrentVideo(element)) return;
     metadataVideo = null;
+    mediaErrorCode = element.error?.code ?? null;
     appStore.clearSegmentLoop();
     mediaLoadFailed = true;
     appStore.isPlaying = false;
@@ -462,14 +507,35 @@
       </div>
 
       {#if mediaLoadFailed}
-        <div class="flex flex-wrap items-center gap-2 rounded-[16px] border border-white/[0.08] px-3 py-2 text-[12px]">
-          <p class="min-w-0 flex-1 text-[#9AA0A6]">если запись была перемещена, выберите тот же файл</p>
-          <button
-            type="button"
-            onclick={pickRelocatedRecording}
-            disabled={pickingRecording || appStore.pipeline.active}
-            class="glass-btn-tonal rounded-full px-3 py-1 text-[12px] cursor-pointer disabled:opacity-40"
-          >указать файл записи</button>
+        <div class="flex flex-col gap-2 rounded-[16px] border border-white/[0.08] px-3 py-2 text-[12px]">
+          <p class="text-[#E8EAED]">{mediaErrorHint(mediaErrorCode)}</p>
+          <p class="text-[#9AA0A6]">если запись была перемещена, выберите тот же файл</p>
+          <div class="flex flex-wrap gap-1.5">
+            <button type="button" onclick={retryRecording} class="glass-btn-tonal rounded-full px-3 py-1 text-[12px] cursor-pointer">повторить загрузку</button>
+            <button
+              type="button"
+              onclick={checkRecording}
+              disabled={checkingRecording}
+              class="glass-btn-tonal rounded-full px-3 py-1 text-[12px] cursor-pointer disabled:opacity-40"
+            >проверить файл</button>
+            <button
+              type="button"
+              onclick={pickRelocatedRecording}
+              disabled={pickingRecording || appStore.pipeline.active}
+              class="glass-btn-tonal rounded-full px-3 py-1 text-[12px] cursor-pointer disabled:opacity-40"
+            >указать файл записи</button>
+          </div>
+          {#if recordingCheck}
+            <p role="status" class="text-[#9AA0A6]">
+              {#if recordingCheck === "found"}
+                локальный файл найден, но воспроизведение не подтверждено
+              {:else if recordingCheck === "unavailable"}
+                файл недоступен для проверки или его формат не поддерживается
+              {:else}
+                не удалось проверить файл
+              {/if}
+            </p>
+          {/if}
         </div>
       {/if}
 

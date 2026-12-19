@@ -103,6 +103,7 @@ pub fn run() {
             commands::list_projects,
             commands::get_project,
             commands::rename_project,
+            commands::check_project_recording,
             commands::relink_project_media,
             commands::delete_project,
             commands::get_playback_position,

@@ -885,6 +885,21 @@ impl Storage {
         })
     }
 
+    /// Read only the stored source path for a project.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite cannot read the path.
+    pub fn project_media_path(&self, project_id: &str) -> AppResult<Option<String>> {
+        Ok(self
+            .connect()?
+            .query_row(
+                "SELECT media_path FROM projects WHERE id = ?1",
+                params![project_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     /// Relink the original recording without changing its transcript or history.
     ///
     /// # Errors
