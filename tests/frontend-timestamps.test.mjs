@@ -13,7 +13,7 @@ const vite = await createServer({
 after(() => vite.close());
 
 const { addVocabularySuggestion, formatBookmarkList, formatTimestamp, makeVocabularySuggestion, parseTimestampToMs } = await vite.ssrLoadModule("/src/lib/format.ts");
-const { parseInlineTokens, parseMarkdownBlocks } = await vite.ssrLoadModule("/src/lib/markdown.ts");
+const { getMarkdownHeadings, parseInlineTokens, parseMarkdownBlocks } = await vite.ssrLoadModule("/src/lib/markdown.ts");
 
 test("accepts player timestamps and standalone timestamps copied from a quote", () => {
   for (const [text, expected] of [
@@ -70,6 +70,15 @@ test("turns valid summary timestamps into seek tokens", () => {
     { kind: "timestamp", label: "01:23", ms: 83_000 },
     { kind: "text", text: " и итог " },
     { kind: "timestamp", label: "01:02:03", ms: 3_723_000 },
+  ]);
+});
+
+test("lists saved summary headings by block index without collapsing duplicate titles", () => {
+  const markdown = "# план [01:23]\n\nтекст\n\n### `Rust`\n\n# план [01:23]\n\n```\n# не заголовок\n```";
+  assert.deepEqual(getMarkdownHeadings(parseMarkdownBlocks(markdown)), [
+    { index: 0, level: 1, title: "план 01:23" },
+    { index: 2, level: 3, title: "Rust" },
+    { index: 3, level: 1, title: "план 01:23" },
   ]);
 });
 

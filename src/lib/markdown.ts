@@ -60,6 +60,16 @@ export function parseInlineTokens(source: string): InlineToken[] {
   return tokens;
 }
 
+export function getMarkdownHeadings(blocks: readonly MarkdownBlock[]) {
+  const headings: { index: number; level: number; title: string }[] = [];
+  for (const [index, block] of blocks.entries()) {
+    if (block.kind !== "heading") continue;
+    const title = block.tokens.map((token) => token.kind === "timestamp" ? token.label : token.text).join("").trim();
+    if (title) headings.push({ index, level: block.level, title });
+  }
+  return headings;
+}
+
 /**
  * Streaming-safe Markdown block parser for Russian AI meeting summaries.
  */

@@ -1,11 +1,12 @@
 <script lang="ts">
   import { formatRelativeDate, pluralizePasses, pluralizeTerms } from "../format";
-  import { parseMarkdownBlocks, type InlineToken } from "../markdown";
+  import { getMarkdownHeadings, parseMarkdownBlocks, type InlineToken } from "../markdown";
   import { appStore } from "../state.svelte";
 
   let copied = $state(false);
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
   let scrollEl = $state<HTMLDivElement | null>(null);
+  let outlineOpen = $state(false);
 
   let activeProject = $derived(appStore.activeProject);
   let hasSegments = $derived((activeProject?.segments.length ?? 0) > 0);
@@ -23,6 +24,22 @@
   });
 
   let blocks = $derived(displayMarkdown ? parseMarkdownBlocks(displayMarkdown) : []);
+  let savedMarkdown = $derived(isStreamingThisProject ? null : activeProject?.aiSummary?.contentMd ?? null);
+  let outline = $derived(savedMarkdown ? getMarkdownHeadings(blocks) : []);
+  let outlineSource = $derived(JSON.stringify([activeProject?.summary.id, savedMarkdown]));
+
+  $effect(() => {
+    if (outlineSource) outlineOpen = false;
+  });
+
+  function navigateToHeading(index: number) {
+    if (!scrollEl || !savedMarkdown) return;
+    const heading = scrollEl.querySelector<HTMLElement>(`[data-summary-heading="${index}"]`);
+    if (!heading) return;
+    const offset = heading.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top;
+    heading.focus({ preventScroll: true });
+    scrollEl.scrollTo({ top: scrollEl.scrollTop + offset - 12, behavior: "smooth" });
+  }
 
   let activeModelLabel = $derived(
     (isStreamingThisProject
@@ -429,20 +446,50 @@
         </div>
       </div>
 
+      {#if outline.length >= 2}
+        <div class="mb-3 max-w-[68ch]">
+          <button
+            type="button"
+            onclick={() => (outlineOpen = !outlineOpen)}
+            aria-expanded={outlineOpen}
+            aria-controls={outlineOpen ? "summary-outline" : undefined}
+            class="glass-chip rounded-full px-3 py-1 text-[12px] text-[#A8C7FA] cursor-pointer"
+          >оглавление</button>
+          {#if outlineOpen}
+            <nav id="summary-outline" aria-label="оглавление саммари" class="mt-2 max-h-36 overflow-y-auto rounded-[14px] border border-white/[0.08] px-2 py-1">
+              <ul>
+                {#each outline as heading (heading.index)}
+                  <li>
+                    <button
+                      type="button"
+                      onclick={() => navigateToHeading(heading.index)}
+                      class="w-full rounded-lg py-1 pr-2 text-left text-[12px] text-[#A8C7FA] hover:bg-white/[0.06] cursor-pointer"
+                      class:pl-2={heading.level <= 2}
+                      class:pl-4={heading.level === 3}
+                      class:pl-6={heading.level >= 4}
+                    >{heading.title}</button>
+                  </li>
+                {/each}
+              </ul>
+            </nav>
+          {/if}
+        </div>
+      {/if}
+
       <!-- Structured Markdown Blocks -->
       <article class="transcript-selectable max-w-[68ch] flex flex-col gap-3.5">
         {#each blocks as block, bIdx (bIdx)}
           {#if block.kind === "heading"}
             {#if block.level === 1 || block.level === 2}
-              <h2 class="font-display text-[16px] font-semibold tracking-[-0.015em] text-[#F1F3F4] mt-3 first:mt-0 pb-1.5 border-b border-white/[0.07]">
+              <h2 data-summary-heading={bIdx} tabindex="-1" class="font-display text-[16px] font-semibold tracking-[-0.015em] text-[#F1F3F4] mt-3 first:mt-0 pb-1.5 border-b border-white/[0.07]">
                 {@render renderTokens(block.tokens)}
               </h2>
             {:else if block.level === 3}
-              <h3 class="font-display text-[14px] font-medium text-[#A8C7FA] mt-2">
+              <h3 data-summary-heading={bIdx} tabindex="-1" class="font-display text-[14px] font-medium text-[#A8C7FA] mt-2">
                 {@render renderTokens(block.tokens)}
               </h3>
             {:else}
-              <h4 class="text-[13.5px] font-medium text-[#E8EAED] mt-1">
+              <h4 data-summary-heading={bIdx} tabindex="-1" class="text-[13.5px] font-medium text-[#E8EAED] mt-1">
                 {@render renderTokens(block.tokens)}
               </h4>
             {/if}
