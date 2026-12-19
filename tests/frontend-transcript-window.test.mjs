@@ -1,15 +1,8 @@
 import assert from "node:assert/strict";
-import { after, test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { createServer } from "vite";
+import { test } from "node:test";
+import { createFrontendTestServer } from "./frontend-test-server.mjs";
 
-const vite = await createServer({
-  root: fileURLToPath(new URL("../", import.meta.url)),
-  configFile: false,
-  appType: "custom",
-  server: { middlewareMode: true, hmr: false, ws: false, watch: null },
-});
-after(() => vite.close());
+const vite = await createFrontendTestServer();
 
 const { getTranscriptWindow } = await vite.ssrLoadModule("/src/lib/transcript-window.ts");
 

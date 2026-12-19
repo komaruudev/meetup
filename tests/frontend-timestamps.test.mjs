@@ -1,16 +1,8 @@
 import assert from "node:assert/strict";
-import { after, test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { createServer } from "vite";
+import { test } from "node:test";
+import { createFrontendTestServer } from "./frontend-test-server.mjs";
 
-// Use the existing TypeScript loader without starting a listening server.
-const vite = await createServer({
-  root: fileURLToPath(new URL("../", import.meta.url)),
-  configFile: false,
-  appType: "custom",
-  server: { middlewareMode: true, hmr: false, ws: false, watch: null },
-});
-after(() => vite.close());
+const vite = await createFrontendTestServer();
 
 const { addVocabularySuggestion, findVocabularyConflicts, formatBookmarkList, formatTimestamp, formatTranscriptQuote, formatTranscriptQuotes, makeVocabularySuggestion, parseTimestampToMs } = await vite.ssrLoadModule("/src/lib/format.ts");
 const { findSummaryMatches, getMarkdownHeadings, getMarkdownSection, getSummaryChecklist, parseInlineTokens, parseMarkdownBlocks, toggleSavedSummaryTask } = await vite.ssrLoadModule("/src/lib/markdown.ts");
