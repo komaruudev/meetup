@@ -15,6 +15,20 @@
   let error = $state("");
   let mounted = false;
 
+  let neighbors = $derived.by(() => {
+    const current = appStore.currentTimeMs;
+    let previous: number | null = null;
+    let next: number | null = null;
+    for (const position of positions) {
+      if (position < current) previous = position;
+      else if (position > current) {
+        next = position;
+        break;
+      }
+    }
+    return { previous, next };
+  });
+
   function isCurrent(id: string): boolean {
     return mounted && appStore.activeProject?.summary.id === id;
   }
@@ -64,6 +78,12 @@
     void setBookmark(positionMs, true);
   }
 
+  function seekToBookmark(positionMs: number | null) {
+    if (positionMs !== null && !loading && isCurrent(projectId)) {
+      appStore.requestSeek(positionMs);
+    }
+  }
+
   function formatPosition(positionMs: number): string {
     return `${formatTimestamp(positionMs)}.${String(positionMs % 1000).padStart(3, "0")}`;
   }
@@ -71,7 +91,29 @@
 
 <div class="shrink-0 border-b border-white/[0.07] px-4 py-2">
   <div class="flex flex-wrap items-center justify-between gap-2">
-    <h3 class="text-[12px] text-[#9AA0A6]">закладки</h3>
+    <div class="flex items-center gap-1.5">
+      <h3 class="text-[12px] text-[#9AA0A6]">закладки</h3>
+      {#if positions.length > 0}
+        <div class="flex items-center gap-0.5">
+          <button
+            type="button"
+            onclick={() => seekToBookmark(neighbors.previous)}
+            disabled={loading || neighbors.previous === null}
+            title="предыдущая закладка"
+            aria-label="предыдущая закладка"
+            class="rounded-full px-2 py-0.5 text-[13px] text-[#A8C7FA] hover:bg-white/[0.08] disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+          >‹</button>
+          <button
+            type="button"
+            onclick={() => seekToBookmark(neighbors.next)}
+            disabled={loading || neighbors.next === null}
+            title="следующая закладка"
+            aria-label="следующая закладка"
+            class="rounded-full px-2 py-0.5 text-[13px] text-[#A8C7FA] hover:bg-white/[0.08] disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+          >›</button>
+        </div>
+      {/if}
+    </div>
     <button
       type="button"
       onclick={addCurrentBookmark}
@@ -98,7 +140,7 @@
         <li class="flex items-center rounded-full border border-white/[0.10] bg-white/[0.045]">
           <button
             type="button"
-            onclick={() => appStore.requestSeek(position)}
+            onclick={() => seekToBookmark(position)}
             aria-label={`перейти к ${label}`}
             class="rounded-full px-2.5 py-1 font-mono-tabular text-[11px] text-[#A8C7FA] hover:bg-white/[0.08] cursor-pointer"
           >{label}</button>
