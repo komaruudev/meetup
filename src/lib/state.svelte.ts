@@ -327,24 +327,27 @@ export class MeetupStore {
     }
   }
 
-  async updateSpeakerName(speakerId: number, displayName: string): Promise<void> {
-    if (!this.activeProject) return;
-    const projectId = this.activeProject.summary.id;
+  async updateSpeakerName(projectId: string, speakerId: number, displayName: string): Promise<void> {
+    if (this.activeProject?.summary.id !== projectId) return;
     const finalName = displayName.trim() || `спикер ${speakerId}`;
     try {
       await api.renameSpeaker(projectId, speakerId, finalName);
-      const existing = this.activeProject.speakers.find((s) => s.speakerId === speakerId);
+      const project = this.activeProject;
+      if (project?.summary.id !== projectId) return;
+      const existing = project.speakers.find((s) => s.speakerId === speakerId);
       if (existing) {
         existing.displayName = finalName;
       } else {
-        this.activeProject.speakers.push({
+        project.speakers.push({
           speakerId,
           displayName: finalName,
           colorIndex: (speakerId - 1) % 6,
         });
       }
     } catch (err) {
-      this.showToast(api.extractErrorMessage(err), "error");
+      if (this.activeProject?.summary.id === projectId) {
+        this.showToast(api.extractErrorMessage(err), "error");
+      }
     }
   }
 

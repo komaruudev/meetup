@@ -18,7 +18,12 @@
   let viewportHeight = $state(640);
 
   // Inline speaker rename popover state
-  let renamingSpeakerId = $state<number | null>(null);
+  let speakerRename = $state.raw<{ projectId: string; speakerId: number } | null>(null);
+  let renamingSpeakerId = $derived(
+    speakerRename && speakerRename.projectId === appStore.activeProject?.summary.id
+      ? speakerRename.speakerId
+      : null,
+  );
   let speakerDraft = $state("");
 
   let projectId = $derived(appStore.activeProject?.summary.id);
@@ -43,6 +48,7 @@
   $effect.pre(() => {
     if (speakerSelection && selectedSpeakerId === null) speakerSelection = null;
     if (overviewProject !== null && overviewProject !== projectId) overviewProject = null;
+    if (speakerRename && speakerRename.projectId !== projectId) speakerRename = null;
   });
 
   function selectSpeaker(value: string) {
@@ -166,15 +172,17 @@
   }
 
   function openRename(speakerId: number) {
-    renamingSpeakerId = speakerId;
+    const id = appStore.activeProject?.summary.id;
+    if (!id) return;
+    speakerRename = { projectId: id, speakerId };
     speakerDraft = appStore.speakerNameMap.get(speakerId) ?? `спикер ${speakerId}`;
   }
 
   async function saveSpeakerRename() {
-    if (renamingSpeakerId === null) return;
-    const id = renamingSpeakerId;
-    renamingSpeakerId = null;
-    await appStore.updateSpeakerName(id, speakerDraft);
+    const rename = speakerRename;
+    speakerRename = null;
+    if (!rename || rename.projectId !== appStore.activeProject?.summary.id) return;
+    await appStore.updateSpeakerName(rename.projectId, rename.speakerId, speakerDraft);
   }
 
   function speakerLabel(speakerId: number): string {
@@ -511,7 +519,7 @@
           placeholder="например, Алексей"
           onkeydown={(e) => {
             if (e.key === "Enter") void saveSpeakerRename();
-            if (e.key === "Escape") renamingSpeakerId = null;
+            if (e.key === "Escape") speakerRename = null;
           }}
           class="glass-input flex-1 rounded-full px-3.5 py-1 text-[13px]"
         />
@@ -524,7 +532,7 @@
         </button>
         <button
           type="button"
-          onclick={() => (renamingSpeakerId = null)}
+          onclick={() => (speakerRename = null)}
           class="text-[12px] text-[#9AA0A6] hover:text-[#E8EAED] px-2 cursor-pointer"
         >
           отмена

@@ -26,7 +26,12 @@
   let titleDraft = $state("");
 
   // Inline speaker rename directly from the left speaker strip
-  let renamingSpeakerId = $state<number | null>(null);
+  let speakerRename = $state.raw<{ projectId: string; speakerId: number } | null>(null);
+  let renamingSpeakerId = $derived(
+    speakerRename && speakerRename.projectId === appStore.activeProject?.summary.id
+      ? speakerRename.speakerId
+      : null,
+  );
   let speakerDraft = $state("");
 
   // Timeline hover preview state
@@ -87,7 +92,7 @@
     hasVisualTrack = !isAudioOnlyExt;
     mediaLoadFailed = false;
     appStore.isPlaying = false;
-    renamingSpeakerId = null;
+    speakerRename = null;
   });
 
   $effect(() => {
@@ -272,15 +277,17 @@
   }
 
   function startRenameSpeaker(speakerId: number) {
-    renamingSpeakerId = speakerId;
+    const id = appStore.activeProject?.summary.id;
+    if (!id) return;
+    speakerRename = { projectId: id, speakerId };
     speakerDraft = appStore.speakerNameMap.get(speakerId) ?? `спикер ${speakerId}`;
   }
 
   async function commitSpeakerRename() {
-    if (renamingSpeakerId === null) return;
-    const id = renamingSpeakerId;
-    renamingSpeakerId = null;
-    await appStore.updateSpeakerName(id, speakerDraft);
+    const rename = speakerRename;
+    speakerRename = null;
+    if (!rename || rename.projectId !== appStore.activeProject?.summary.id) return;
+    await appStore.updateSpeakerName(rename.projectId, rename.speakerId, speakerDraft);
   }
 
   async function handleRetranscribe() {
@@ -670,7 +677,7 @@
                 placeholder={`имя для спикера ${renamingSpeakerId}`}
                 onkeydown={(e) => {
                   if (e.key === "Enter") void commitSpeakerRename();
-                  if (e.key === "Escape") renamingSpeakerId = null;
+                  if (e.key === "Escape") speakerRename = null;
                 }}
                 class="glass-input flex-1 rounded-full px-3 py-1 text-[12.5px]"
               />
@@ -683,7 +690,7 @@
               </button>
               <button
                 type="button"
-                onclick={() => (renamingSpeakerId = null)}
+                onclick={() => (speakerRename = null)}
                 class="text-[12px] text-[#9AA0A6] hover:text-[#E8EAED] px-1.5 cursor-pointer"
               >
                 отмена
