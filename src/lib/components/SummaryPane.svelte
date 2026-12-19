@@ -1,6 +1,6 @@
 <script lang="ts">
   import { formatRelativeDate, pluralizePasses, pluralizeTerms } from "../format";
-  import { findSummaryMatches, getMarkdownHeadings, parseMarkdownBlocks, type InlineToken } from "../markdown";
+  import { findSummaryMatches, getMarkdownHeadings, getMarkdownSection, parseMarkdownBlocks, type InlineToken } from "../markdown";
   import { appStore } from "../state.svelte";
 
   let copied = $state(false);
@@ -75,6 +75,19 @@
       matchIndex = -1;
     }
   });
+
+  async function copySection(index: number) {
+    if (!savedMarkdown) return;
+    const source = outlineSource;
+    const text = getMarkdownSection(savedMarkdown, blocks, index);
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      if (outlineSource === source) appStore.showToast("раздел саммари скопирован", "success");
+    } catch {
+      if (outlineSource === source) appStore.showToast("не удалось скопировать раздел", "error");
+    }
+  }
 
   function navigateToHeading(index: number) {
     if (!scrollEl || !savedMarkdown) return;
@@ -528,7 +541,7 @@
         </form>
       {/if}
 
-      {#if outline.length >= 2}
+      {#if outline.length > 0}
         <div class="mb-3 max-w-[68ch]">
           <button
             type="button"
@@ -541,7 +554,7 @@
             <nav id="summary-outline" aria-label="оглавление саммари" class="mt-2 max-h-36 overflow-y-auto rounded-[14px] border border-white/[0.08] px-2 py-1">
               <ul>
                 {#each outline as heading (heading.index)}
-                  <li>
+                  <li class="flex items-start gap-1">
                     <button
                       type="button"
                       onclick={() => navigateToHeading(heading.index)}
@@ -550,6 +563,12 @@
                       class:pl-4={heading.level === 3}
                       class:pl-6={heading.level >= 4}
                     >{heading.title}</button>
+                    <button
+                      type="button"
+                      onclick={() => copySection(heading.index)}
+                      aria-label={`копировать раздел ${heading.title}`}
+                      class="shrink-0 rounded-lg px-2 py-1 text-[11px] text-[#9AA0A6] hover:bg-white/[0.06] hover:text-[#E8EAED] cursor-pointer"
+                    >копировать</button>
                   </li>
                 {/each}
               </ul>

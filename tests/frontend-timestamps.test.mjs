@@ -13,7 +13,7 @@ const vite = await createServer({
 after(() => vite.close());
 
 const { addVocabularySuggestion, findVocabularyConflicts, formatBookmarkList, formatTimestamp, formatTranscriptQuote, formatTranscriptQuotes, makeVocabularySuggestion, parseTimestampToMs } = await vite.ssrLoadModule("/src/lib/format.ts");
-const { findSummaryMatches, getMarkdownHeadings, parseInlineTokens, parseMarkdownBlocks } = await vite.ssrLoadModule("/src/lib/markdown.ts");
+const { findSummaryMatches, getMarkdownHeadings, getMarkdownSection, parseInlineTokens, parseMarkdownBlocks } = await vite.ssrLoadModule("/src/lib/markdown.ts");
 
 test("accepts player timestamps and standalone timestamps copied from a quote", () => {
   for (const [text, expected] of [
@@ -117,6 +117,18 @@ test("searches visible summary text by block, not across unrelated list items", 
   assert.deepEqual(findSummaryMatches(blocks, "RE\u0301SUME\u0301"), [2]);
   assert.deepEqual(findSummaryMatches(blocks, "решение 01:23"), [0]);
   assert.deepEqual(findSummaryMatches(blocks, " "), []);
+});
+
+test("copies the raw Markdown range of a heading, keeping nested and fenced content", () => {
+  const markdown = "вступление\r\n\r\n## Решения\r\n**Rust** [01:23]\r\n### Детали\r\n```\r\n## не секция\r\n```\r\n\r\n## Решения\r\n- финал";
+  const blocks = parseMarkdownBlocks(markdown);
+  const headings = getMarkdownHeadings(blocks);
+  assert.equal(getMarkdownSection(markdown, blocks, headings[0].index),
+    "## Решения\n**Rust** [01:23]\n### Детали\n```\n## не секция\n```\n");
+  assert.equal(getMarkdownSection(markdown, blocks, headings[2].index), "## Решения\n- финал");
+  assert.equal(getMarkdownSection(markdown, blocks, 0), null);
+  const openFence = "# Секция\n```text\n# не заголовок";
+  assert.equal(getMarkdownSection(openFence, parseMarkdownBlocks(openFence), 0), openFence);
 });
 
 test("keeps invalid and code-formatted timestamps as text", () => {

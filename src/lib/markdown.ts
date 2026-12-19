@@ -8,7 +8,7 @@ export type InlineToken =
   | { kind: "timestamp"; label: string; ms: number };
 
 export type MarkdownBlock =
-  | { kind: "heading"; level: 1 | 2 | 3 | 4; tokens: InlineToken[] }
+  | { kind: "heading"; level: 1 | 2 | 3 | 4; sourceLine: number; tokens: InlineToken[] }
   | { kind: "paragraph"; tokens: InlineToken[] }
   | { kind: "list"; ordered: boolean; items: InlineToken[][] }
   | { kind: "quote"; tokens: InlineToken[] }
@@ -89,6 +89,24 @@ export function getMarkdownHeadings(blocks: readonly MarkdownBlock[]) {
   return headings;
 }
 
+export function getMarkdownSection(
+  markdown: string,
+  blocks: readonly MarkdownBlock[],
+  index: number,
+): string | null {
+  const heading = blocks[index];
+  if (heading?.kind !== "heading") return null;
+  let endLine: number | undefined;
+  for (let nextIndex = index + 1; nextIndex < blocks.length; nextIndex += 1) {
+    const next = blocks[nextIndex];
+    if (next.kind === "heading" && next.level <= heading.level) {
+      endLine = next.sourceLine;
+      break;
+    }
+  }
+  return markdown.replace(/\r\n/g, "\n").split("\n").slice(heading.sourceLine, endLine).join("\n");
+}
+
 /**
  * Streaming-safe Markdown block parser for Russian AI meeting summaries.
  */
@@ -134,6 +152,7 @@ export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
       blocks.push({
         kind: "heading",
         level,
+        sourceLine: i,
         tokens: parseInlineTokens(headingMatch[2].trim()),
       });
       i += 1;
