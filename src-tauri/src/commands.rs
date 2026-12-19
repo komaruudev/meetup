@@ -21,7 +21,7 @@ use crate::engine::{
 };
 use crate::error::{AppResult, CmdResult, CommandError, MeetupError};
 use crate::export::{
-    export_project, export_speaker_txt, export_summary_text, render_multipass_bundle,
+    export_project, export_speaker_transcript, export_summary_text, render_multipass_bundle,
     write_multipass_bundle, ExportFormat, SummaryExportFormat,
 };
 use crate::hardware::{self, HardwareSummary};
@@ -618,10 +618,10 @@ pub async fn export_transcript(
     dest_path: String,
     speaker_id: Option<i32>,
 ) -> CmdResult<()> {
-    if speaker_id.is_some() && format != ExportFormat::Txt {
+    if speaker_id.is_some() && !format.supports_speaker_filter() {
         return Err(CommandError::new(
             "invalid_input",
-            "отдельные реплики спикера можно сохранить в TXT",
+            "отдельные реплики спикера можно сохранить в TXT, SRT или VTT",
         ));
     }
     let storage = state.storage.clone();
@@ -632,7 +632,7 @@ pub async fn export_transcript(
         .ok_or_else(|| CommandError::new("not_found", "проект не найден"))?;
 
     let rendered = match speaker_id {
-        Some(id) => export_speaker_txt(detail, id),
+        Some(id) => export_speaker_transcript(detail, id, format),
         None => export_project(&detail, format),
     }
     .map_err(CommandError::from)?;

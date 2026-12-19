@@ -19,6 +19,12 @@
     { id: "json", label: "JSON", hint: "полные данные и слова" },
   ];
 
+  const speakerFormats: { id: ExportFormat; label: string }[] = [
+    { id: "txt", label: "TXT" },
+    { id: "srt", label: "SRT" },
+    { id: "vtt", label: "VTT" },
+  ];
+
   async function handleExport(fmt: ExportFormat, onlySpeakerId?: number) {
     const project = appStore.activeProject?.summary;
     if (!project || exporting || (onlySpeakerId !== undefined && !canExportSpeaker)) return;
@@ -98,15 +104,19 @@
 
       {#if canExportSpeaker && speakerId !== null}
         <div class="my-1 border-t border-white/[0.08]"></div>
-        <button
-          type="button"
-          onclick={() => speakerId !== null && handleExport("txt", speakerId)}
-          title="все сохранённые реплики выбранного спикера, независимо от текстового поиска"
-          class="w-full rounded-[12px] px-3 py-2 text-left hover:bg-white/[0.08] calm-transition flex items-center justify-between gap-2 cursor-pointer"
-        >
-          <span class="text-[12px] text-[#E8EAED]">все реплики выбранного спикера</span>
-          <span class="font-mono-tabular text-[11px] text-[#A8C7FA]">TXT</span>
-        </button>
+        <div role="group" aria-label="экспорт реплик выбранного спикера" class="rounded-[12px] px-3 py-1.5">
+          <p class="mb-1.5 text-[12px] text-[#E8EAED]" title="независимо от текстового поиска">все реплики выбранного спикера</p>
+          <div class="flex flex-wrap gap-1">
+            {#each speakerFormats as fmt (fmt.id)}
+              <button
+                type="button"
+                onclick={() => speakerId !== null && handleExport(fmt.id, speakerId)}
+                aria-label={`экспорт реплик выбранного спикера в ${fmt.label}`}
+                class="glass-chip rounded-full px-2.5 py-0.5 font-mono-tabular text-[11px] text-[#A8C7FA] cursor-pointer"
+              >{fmt.label}</button>
+            {/each}
+          </div>
+        </div>
       {/if}
 
       {#if appStore.completedPassCount > 1}

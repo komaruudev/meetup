@@ -23,6 +23,13 @@ pub enum ExportFormat {
     Json,
 }
 
+impl ExportFormat {
+    #[must_use]
+    pub const fn supports_speaker_filter(self) -> bool {
+        matches!(self, Self::Txt | Self::Srt | Self::Vtt)
+    }
+}
+
 /// Supported AI summary export formats.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -54,11 +61,20 @@ pub fn export_project(detail: &ProjectDetail, format: ExportFormat) -> AppResult
     }
 }
 
-/// Export saved TXT dialogue for just one speaker, preserving its original timecodes.
+/// Export dialogue or subtitles for one speaker, preserving the original timecodes.
 ///
 /// # Errors
-/// Returns an error if the requested speaker has no saved dialogue.
-pub fn export_speaker_txt(mut detail: ProjectDetail, speaker_id: i32) -> AppResult<String> {
+/// Returns an error if the format does not support filtering or no saved dialogue matches.
+pub fn export_speaker_transcript(
+    mut detail: ProjectDetail,
+    speaker_id: i32,
+    format: ExportFormat,
+) -> AppResult<String> {
+    if !format.supports_speaker_filter() {
+        return Err(MeetupError::InvalidInput(
+            "формат не поддерживает экспорт реплик одного спикера".to_string(),
+        ));
+    }
     detail
         .segments
         .retain(|segment| segment.speaker_id == speaker_id);
@@ -67,7 +83,7 @@ pub fn export_speaker_txt(mut detail: ProjectDetail, speaker_id: i32) -> AppResu
             "у выбранного спикера нет сохранённых реплик".to_string(),
         ));
     }
-    export_project(&detail, ExportFormat::Txt)
+    export_project(&detail, format)
 }
 
 /// Sanitize a meetup title into a safe cross-platform file stem for `<meetup_name>.multipass.md`.
@@ -511,7 +527,7 @@ mod tests {
     }
 
     #[test]
-    fn speaker_txt_exports_only_the_selected_id() -> AppResult<()> {
+    fn speaker_exports_keep_the_selected_id_and_original_timestamps() -> AppResult<()> {
         let mut detail = sample_detail();
         detail.speakers[0].display_name = "Participant".to_string();
         detail.speakers.push(SpeakerMeta {
@@ -538,12 +554,28 @@ mod tests {
 
         let complete = export_project(&detail, ExportFormat::Txt)?;
         assert!(complete.contains("not the same speaker"));
-        let filtered = export_speaker_txt(detail, 1)?;
+        let filtered = export_speaker_transcript(detail.clone(), 1, ExportFormat::Txt)?;
         assert!(filtered.starts_with("[00:01] Participant: "));
         assert!(filtered.ends_with("[00:07] Participant: Rust\nClickHouse\n"));
         assert!(!filtered.contains("not the same speaker"));
+        let srt = export_speaker_transcript(detail.clone(), 1, ExportFormat::Srt)?;
+        assert!(srt.starts_with("1\n00:00:01,250 --> 00:00:04,800\n"));
+        assert!(srt.contains("\n2\n00:00:07,000 --> 00:00:08,000\n"));
+        assert!(!srt.contains("not the same speaker"));
+        let vtt = export_speaker_transcript(detail, 1, ExportFormat::Vtt)?;
+        assert!(vtt.starts_with("WEBVTT"));
+        assert_eq!(vtt.matches("WEBVTT").count(), 1);
+        assert!(vtt.contains("00:00:01.250 --> 00:00:04.800"));
+        assert!(vtt.contains("00:00:07.000 --> 00:00:08.000"));
+        assert!(!vtt.contains("not the same speaker"));
+        for format in [ExportFormat::Md, ExportFormat::Json] {
+            assert!(matches!(
+                export_speaker_transcript(sample_detail(), 1, format),
+                Err(MeetupError::InvalidInput(_))
+            ));
+        }
         assert!(matches!(
-            export_speaker_txt(sample_detail(), 2),
+            export_speaker_transcript(sample_detail(), 2, ExportFormat::Srt),
             Err(MeetupError::InvalidInput(_))
         ));
         Ok(())
