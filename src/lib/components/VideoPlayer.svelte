@@ -45,6 +45,12 @@
     return videoEl === element && element.dataset.mediaKey === mediaKey;
   }
 
+  let activeLoop = $derived(
+    appStore.segmentLoop?.projectId === appStore.activeProject?.summary.id
+      ? appStore.segmentLoop
+      : null,
+  );
+
   let fileExtBadge = $derived.by(() => {
     const ext = mediaExtension(appStore.activeProject?.summary.mediaPath ?? "");
     return ext ? ext.toUpperCase() : "MEDIA";
@@ -163,8 +169,7 @@
       ? videoEl.duration
       : effectiveDurationMs / 1000;
     const next = Math.max(0, Math.min(maxSec, videoEl.currentTime + deltaSec));
-    videoEl.currentTime = next;
-    appStore.currentTimeMs = Math.round(next * 1000);
+    appStore.requestSeek(Math.round(next * 1000));
   }
 
   function cycleSpeed() {
@@ -187,7 +192,33 @@
 
   function handleTimeUpdate(element: HTMLVideoElement) {
     if (!isCurrentVideo(element) || !mediaReady || appStore.seekRequestMs !== null) return;
-    appStore.currentTimeMs = Math.round(element.currentTime * 1000);
+    const timeMs = Math.round(element.currentTime * 1000);
+    if (activeLoop && !element.paused && timeMs >= activeLoop.endMs) {
+      element.currentTime = activeLoop.startMs / 1000;
+      appStore.currentTimeMs = activeLoop.startMs;
+    } else {
+      appStore.currentTimeMs = timeMs;
+    }
+  }
+
+  function handleEnded(element: HTMLVideoElement) {
+    if (!isCurrentVideo(element)) return;
+    appStore.isPlaying = false;
+    const loop = activeLoop;
+    if (!loop || !mediaReady || appStore.seekRequestMs !== null) return;
+    if (loop.startMs >= element.duration * 1000) {
+      appStore.clearSegmentLoop();
+      return;
+    }
+
+    element.currentTime = loop.startMs / 1000;
+    appStore.currentTimeMs = loop.startMs;
+    void element.play().catch((error: unknown) => {
+      if (!isCurrentVideo(element) || activeLoop !== loop) return;
+      if (error instanceof DOMException && error.name === "AbortError") return;
+      appStore.clearSegmentLoop();
+      appStore.showToast("не удалось продолжить повтор", "error");
+    });
   }
 
   function handleLoadedMetadata(element: HTMLVideoElement) {
@@ -206,6 +237,7 @@
   function handleMediaError(element: HTMLVideoElement) {
     if (!isCurrentVideo(element)) return;
     metadataVideo = null;
+    appStore.clearSegmentLoop();
     mediaLoadFailed = true;
     appStore.isPlaying = false;
   }
@@ -283,7 +315,7 @@
             }}
             onplay={(event) => handlePlaybackState(event.currentTarget, true)}
             onpause={(event) => handlePlaybackState(event.currentTarget, false)}
-            onended={(event) => handlePlaybackState(event.currentTarget, false)}
+            onended={(event) => handleEnded(event.currentTarget)}
             class="h-full w-full object-contain cursor-pointer"
             class:opacity-0={showGlassPlaceholder}
           ></video>
@@ -498,6 +530,12 @@
             />
           </div>
         </div>
+        {#if activeLoop}
+          <div class="flex flex-wrap items-center justify-between gap-1.5 px-2 text-[12px] text-[#A8C7FA]">
+            <span>повтор реплики <span class="font-mono-tabular">{formatTimestamp(activeLoop.startMs)}–{formatTimestamp(activeLoop.endMs)}</span></span>
+            <button type="button" onclick={() => appStore.clearSegmentLoop()} class="glass-btn-tonal rounded-full px-2.5 py-0.5 cursor-pointer">выключить повтор</button>
+          </div>
+        {/if}
         {#if jumpProjectId !== null}
           <form id="player-time-jump" onsubmit={submitJump} class="flex flex-wrap items-center gap-2 px-1">
             <input

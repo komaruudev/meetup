@@ -541,7 +541,7 @@
                   : "bg-white/[0.025] border-white/[0.06] hover:bg-white/[0.04]"
               }`}
             >
-              <!-- Speaker pill, clickable timestamp and quote action -->
+              <!-- Speaker pill, clickable timestamp and transcript actions -->
               <div class="flex items-center justify-between gap-2 mb-2">
                 <button
                   type="button"
@@ -562,6 +562,19 @@
                     class="font-mono-tabular text-[11.5px] text-[#9AA0A6] hover:text-[#A8C7FA] px-2 py-0.5 rounded-full hover:bg-white/[0.06] calm-transition cursor-pointer"
                   >
                     {formatTimestamp(seg.startMs)}
+                  </button>
+                  <button
+                    type="button"
+                    onclick={() => appStore.toggleSegmentLoop(seg)}
+                    disabled={seg.endMs <= seg.startMs}
+                    title="повторять реплику"
+                    aria-label="повторять реплику"
+                    aria-pressed={appStore.segmentLoop?.projectId === projectId && appStore.segmentLoop?.segmentId === seg.id}
+                    class="flex h-7 w-7 items-center justify-center rounded-full text-[#9AA0A6] hover:text-[#A8C7FA] hover:bg-white/[0.06] aria-pressed:text-[#A8C7FA] aria-pressed:bg-[#A8C7FA]/15 disabled:opacity-40 calm-transition cursor-pointer"
+                  >
+                    <svg class="h-3.5 w-3.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M4.25 4.5h5.5a3 3 0 0 1 3 3v1M4.25 4.5l2-2m-2 2 2 2M11.75 11.5h-5.5a3 3 0 0 1-3-3v-1m8.5 4-2-2m2 2-2 2" />
+                    </svg>
                   </button>
                   <button
                     type="button"

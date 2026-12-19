@@ -91,6 +91,12 @@ export class MeetupStore {
   isPlaying = $state(false);
   playbackRate = $state(1);
   seekRequestMs = $state<number | null>(null);
+  segmentLoop = $state.raw<{
+    projectId: string;
+    segmentId: string;
+    startMs: number;
+    endMs: number;
+  } | null>(null);
 
   // Transcript UI state
   searchQuery = $state("");
@@ -215,13 +221,36 @@ export class MeetupStore {
     this.durationMs = 0;
     this.isPlaying = false;
     this.seekRequestMs = null;
+    this.clearSegmentLoop();
     this.searchQuery = "";
     this.summaryError = null;
     this.lastBundlePath = null;
   }
 
+  toggleSegmentLoop(segment: DialogueSegment): void {
+    const projectId = this.activeProject?.summary.id;
+    if (!projectId) return;
+    if (this.segmentLoop?.projectId === projectId && this.segmentLoop.segmentId === segment.id) {
+      this.clearSegmentLoop();
+      return;
+    }
+
+    const startMs = Math.max(0, segment.startMs);
+    const endMs = this.durationMs > 0 ? Math.min(segment.endMs, this.durationMs) : segment.endMs;
+    if (!Number.isFinite(segment.startMs) || !Number.isFinite(segment.endMs) || endMs <= startMs) return;
+
+    this.segmentLoop = { projectId, segmentId: segment.id, startMs, endMs };
+    this.requestSeek(startMs);
+  }
+
+  clearSegmentLoop(): void {
+    this.segmentLoop = null;
+  }
+
   requestSeek(ms: number): void {
     const clamped = Math.max(0, ms);
+    const loop = this.segmentLoop;
+    if (loop && (clamped < loop.startMs || clamped >= loop.endMs)) this.clearSegmentLoop();
     this.currentTimeMs = clamped;
     this.seekRequestMs = clamped;
   }
@@ -240,6 +269,7 @@ export class MeetupStore {
         this.showToast("проект не найден", "error");
         return;
       }
+      this.clearSegmentLoop();
       this.activeProject = detail;
       this.rightPaneView = "transcript";
       this.durationMs = detail.summary.durationMs;
@@ -350,6 +380,8 @@ export class MeetupStore {
       this.rightPaneView = "transcript";
       this.lastBundlePath = null;
       // Open studio immediately so user can watch the video while transcription streams in.
+      this.clearSegmentLoop();
+      this.seekRequestMs = null;
       this.activeProject = {
         summary: project,
         speakers: [],
