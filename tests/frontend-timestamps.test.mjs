@@ -12,7 +12,7 @@ const vite = await createServer({
 });
 after(() => vite.close());
 
-const { formatTimestamp, parseTimestampToMs } = await vite.ssrLoadModule("/src/lib/format.ts");
+const { formatBookmarkList, formatTimestamp, parseTimestampToMs } = await vite.ssrLoadModule("/src/lib/format.ts");
 const { parseInlineTokens, parseMarkdownBlocks } = await vite.ssrLoadModule("/src/lib/markdown.ts");
 
 test("accepts player timestamps and standalone timestamps copied from a quote", () => {
@@ -40,6 +40,15 @@ test("rejects malformed or unsafe timestamps instead of seeking", () => {
   ]) {
     assert.equal(parseTimestampToMs(text), null, text);
   }
+});
+
+test("copies only bookmark timestamps and one line per optional label", () => {
+  assert.equal(formatBookmarkList([
+    { positionMs: 1, label: null },
+    { positionMs: 1234, label: "решение [Rust] *важно*" },
+    { positionMs: 3_784_005, label: "вопрос\r\nответ" },
+  ]), "00:00.001\n00:01.234 — решение [Rust] *важно*\n01:03:04.005 — вопрос ответ");
+  assert.equal(formatBookmarkList([]), "");
 });
 
 test("turns valid summary timestamps into seek tokens", () => {

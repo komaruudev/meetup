@@ -7,7 +7,7 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { labelProjectBookmark, listProjectBookmarks, setProjectBookmark } from "../api";
-  import { formatTimestamp } from "../format";
+  import { formatBookmarkList, formatBookmarkTime } from "../format";
   import { appStore } from "../state.svelte";
 
   let { projectId }: { projectId: string } = $props();
@@ -118,8 +118,15 @@
     }
   }
 
-  function formatPosition(positionMs: number): string {
-    return `${formatTimestamp(positionMs)}.${String(positionMs % 1000).padStart(3, "0")}`;
+  async function copyBookmarks() {
+    if (loading || bookmarks.length === 0 || !isCurrent(projectId)) return;
+    const list = formatBookmarkList(bookmarks);
+    try {
+      await navigator.clipboard.writeText(list);
+      appStore.showToast("список закладок скопирован", "success");
+    } catch {
+      appStore.showToast("не удалось скопировать закладки", "error");
+    }
   }
 </script>
 
@@ -148,14 +155,22 @@
         </div>
       {/if}
     </div>
-    <button
-      type="button"
-      onclick={addCurrentBookmark}
-      disabled={loading || saving}
-      class="glass-btn-tonal rounded-full px-3 py-1 text-[12px] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-    >
-      добавить закладку
-    </button>
+    <div class="flex flex-wrap items-center gap-1.5">
+      {#if bookmarks.length > 0}
+        <button
+          type="button"
+          onclick={copyBookmarks}
+          disabled={loading}
+          class="glass-btn-tonal rounded-full px-3 py-1 text-[12px] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+        >копировать список</button>
+      {/if}
+      <button
+        type="button"
+        onclick={addCurrentBookmark}
+        disabled={loading || saving}
+        class="glass-btn-tonal rounded-full px-3 py-1 text-[12px] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+      >добавить закладку</button>
+    </div>
   </div>
   {#if error}
     <div class="mt-1 flex items-center gap-2 text-[12px]">
@@ -201,7 +216,7 @@
     <ul class="mt-2 flex max-h-20 flex-wrap gap-1.5 overflow-y-auto" aria-label="таймкоды закладок">
       {#each bookmarks as bookmark (bookmark.positionMs)}
         {@const position = bookmark.positionMs}
-        {@const label = formatPosition(position)}
+        {@const label = formatBookmarkTime(position)}
         <li class="flex items-center rounded-full border border-white/[0.10] bg-white/[0.045]">
           <button
             type="button"

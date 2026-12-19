@@ -1,4 +1,4 @@
-import type { VocabEntry } from "./types";
+import type { ProjectBookmark, VocabEntry } from "./types";
 
 export const SPEAKER_PALETTE = [
   { text: "#A8C7FA", bg: "rgba(168, 199, 250, 0.13)", border: "rgba(168, 199, 250, 0.26)", dot: "#A8C7FA" },
@@ -26,6 +26,18 @@ export function formatTimestamp(ms: number): string {
     return `${pad(hours)}:${pad(minutes)}:${pad(seconds)}`;
   }
   return `${pad(minutes)}:${pad(seconds)}`;
+}
+
+export function formatBookmarkTime(positionMs: number): string {
+  return `${formatTimestamp(positionMs)}.${String(positionMs % 1000).padStart(3, "0")}`;
+}
+
+export function formatBookmarkList(bookmarks: readonly ProjectBookmark[]): string {
+  return bookmarks.map(({ positionMs, label }) => {
+    const time = formatBookmarkTime(positionMs);
+    const singleLine = label?.replace(/[\r\n\u0085\u2028\u2029]+/g, " ").trim();
+    return singleLine ? `${time} — ${singleLine}` : time;
+  }).join("\n");
 }
 
 /** Parse `MM:SS` or `HH:MM:SS` timestamp string into milliseconds. */
