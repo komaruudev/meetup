@@ -12,11 +12,42 @@
   let normalizedQuery = $derived(query.trim());
   let result = $state.raw<SearchResult | null>(null);
   let currentResult = $derived(result?.query === normalizedQuery ? result : null);
+  let currentHits = $derived(currentResult?.status === "success" ? currentResult.hits : []);
+  let selection = $state.raw<{ hits: SearchHit[]; index: number } | null>(null);
+  let activeIndex = $derived(selection?.hits === currentHits ? selection.index : -1);
+
+  const searchResultsId = "projects-search-results";
+  const resultId = (index: number) => `${searchResultsId}-${index}`;
+
+  function handleSearchKeydown(event: KeyboardEvent) {
+    if (
+      event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey ||
+      event.metaKey || event.shiftKey || currentHits.length === 0
+    ) return;
+
+    if (event.key === "Enter") {
+      const hit = currentHits[activeIndex];
+      if (!hit) return;
+      event.preventDefault();
+      void appStore.openProject(hit.projectId, hit.startMs);
+      return;
+    }
+
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    event.preventDefault();
+    const lastIndex = currentHits.length - 1;
+    const index = event.key === "ArrowDown"
+      ? Math.min(lastIndex, activeIndex + 1)
+      : activeIndex < 0 ? lastIndex : Math.max(0, activeIndex - 1);
+    selection = { hits: currentHits, index };
+    document.getElementById(resultId(index))?.scrollIntoView({ block: "nearest" });
+  }
 
   $effect(() => {
     const q = normalizedQuery;
     const open = appStore.projectsOpen;
     result = null;
+    selection = null;
     if (!open || !q) return;
 
     let active = true;
@@ -89,6 +120,13 @@
         <input
           type="text"
           bind:value={query}
+          onkeydown={handleSearchKeydown}
+          role="combobox"
+          aria-label="поиск по расшифровкам"
+          aria-autocomplete="list"
+          aria-expanded={currentHits.length > 0}
+          aria-controls={currentHits.length > 0 ? searchResultsId : undefined}
+          aria-activedescendant={activeIndex >= 0 ? resultId(activeIndex) : undefined}
           placeholder="поиск по всем расшифровкам"
           class="glass-input w-full rounded-full pl-8 pr-8 py-1.5 text-[13px] placeholder:text-[#9AA0A6]/70"
         />
@@ -118,25 +156,37 @@
             найдено фрагментов: {currentResult.hits.length}
           {/if}
         </div>
-        {#each currentResult?.status === "success" ? currentResult.hits : [] as hit (hit.segmentId)}
-          <button
-            type="button"
-            onclick={() => appStore.openProject(hit.projectId, hit.startMs)}
-            class="w-full rounded-[16px] bg-white/[0.035] border border-white/[0.07] hover:bg-white/[0.08] px-3.5 py-2.5 text-left calm-transition cursor-pointer"
-          >
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-[12px] font-medium text-[#A8C7FA] truncate">
-                {hit.projectTitle}
-              </span>
-              <span class="font-mono-tabular text-[11px] text-[#9AA0A6] shrink-0">
-                {formatTimestamp(hit.startMs)}
-              </span>
-            </div>
-            <p class="mt-1 text-[13px] text-[#E8EAED]/90 line-clamp-2 leading-snug">
-              {hit.snippet}
-            </p>
-          </button>
-        {/each}
+        {#if currentHits.length > 0}
+          <div id={searchResultsId} role="listbox" aria-label="фрагменты расшифровок" class="flex flex-col gap-1.5">
+            {#each currentHits as hit, index (hit.segmentId)}
+              <button
+                type="button"
+                id={resultId(index)}
+                role="option"
+                tabindex="-1"
+                aria-selected={index === activeIndex}
+                onclick={() => appStore.openProject(hit.projectId, hit.startMs)}
+                class={`w-full rounded-[16px] border px-3.5 py-2.5 text-left calm-transition cursor-pointer ${
+                  index === activeIndex
+                    ? "bg-[#A8C7FA]/11 border-[#A8C7FA]/32"
+                    : "bg-white/[0.035] border-white/[0.07] hover:bg-white/[0.08]"
+                }`}
+              >
+                <div class="flex items-center justify-between gap-2">
+                  <span class="text-[12px] font-medium text-[#A8C7FA] truncate">
+                    {hit.projectTitle}
+                  </span>
+                  <span class="font-mono-tabular text-[11px] text-[#9AA0A6] shrink-0">
+                    {formatTimestamp(hit.startMs)}
+                  </span>
+                </div>
+                <p class="mt-1 text-[13px] text-[#E8EAED]/90 line-clamp-2 leading-snug">
+                  {hit.snippet}
+                </p>
+              </button>
+            {/each}
+          </div>
+        {/if}
       {:else if appStore.projects.length === 0}
         <div class="py-12 text-center text-[13px] text-[#9AA0A6]">
           сохранённых митапов пока нет
