@@ -9,9 +9,18 @@
     | { query: string; status: "error" };
 
   let query = $state("");
+  let searchScope = $state<"transcripts" | "titles">("transcripts");
   let normalizedQuery = $derived(query.trim());
+  let searchingTranscripts = $derived(searchScope === "transcripts");
+  let visibleProjects = $derived.by(() => {
+    if (searchingTranscripts || !normalizedQuery) return appStore.projects;
+    const needle = normalizedQuery.normalize().toLocaleLowerCase("ru-RU");
+    return appStore.projects.filter((project) =>
+      project.title.normalize().toLocaleLowerCase("ru-RU").includes(needle),
+    );
+  });
   let result = $state.raw<SearchResult | null>(null);
-  let currentResult = $derived(result?.query === normalizedQuery ? result : null);
+  let currentResult = $derived(searchingTranscripts && result?.query === normalizedQuery ? result : null);
   let currentHits = $derived(currentResult?.status === "success" ? currentResult.hits : []);
   let selection = $state.raw<{ hits: SearchHit[]; index: number } | null>(null);
   let activeIndex = $derived(selection?.hits === currentHits ? selection.index : -1);
@@ -46,13 +55,14 @@
   $effect(() => {
     const q = normalizedQuery;
     const open = appStore.projectsOpen;
+    const transcriptScope = searchingTranscripts;
     result = null;
     selection = null;
-    if (!open || !q) return;
+    if (!open || !q || !transcriptScope) return;
 
     let active = true;
     const isCurrent = () =>
-      active && appStore.projectsOpen && normalizedQuery === q;
+      active && appStore.projectsOpen && searchingTranscripts && normalizedQuery === q;
 
     const timer = setTimeout(async () => {
       if (!isCurrent()) return;
@@ -104,8 +114,22 @@
       </button>
     </div>
 
-    <!-- Global FTS5 search across all past meetups -->
-    <div class="px-4 py-3 border-b border-white/[0.06]">
+    <!-- Search transcript fragments or filter local project titles -->
+    <div class="px-4 py-3 border-b border-white/[0.06] flex flex-col gap-2">
+      <div role="group" aria-label="область поиска" class="glass-segment self-start rounded-full p-0.5 flex items-center gap-0.5">
+        <button
+          type="button"
+          aria-pressed={searchingTranscripts}
+          onclick={() => (searchScope = "transcripts")}
+          class="rounded-full px-2.5 py-1 text-[11px] text-[#9AA0A6] hover:text-[#E8EAED] aria-pressed:bg-[#A8C7FA]/15 aria-pressed:text-[#A8C7FA] calm-transition cursor-pointer"
+        >в расшифровках</button>
+        <button
+          type="button"
+          aria-pressed={!searchingTranscripts}
+          onclick={() => (searchScope = "titles")}
+          class="rounded-full px-2.5 py-1 text-[11px] text-[#9AA0A6] hover:text-[#E8EAED] aria-pressed:bg-[#A8C7FA]/15 aria-pressed:text-[#A8C7FA] calm-transition cursor-pointer"
+        >по названиям</button>
+      </div>
       <div class="relative">
         <svg
           class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[#9AA0A6]"
@@ -121,13 +145,13 @@
           type="text"
           bind:value={query}
           onkeydown={handleSearchKeydown}
-          role="combobox"
-          aria-label="поиск по расшифровкам"
-          aria-autocomplete="list"
-          aria-expanded={currentHits.length > 0}
+          role={searchingTranscripts ? "combobox" : undefined}
+          aria-label={searchingTranscripts ? "поиск по расшифровкам" : "поиск по названиям проектов"}
+          aria-autocomplete={searchingTranscripts ? "list" : undefined}
+          aria-expanded={searchingTranscripts ? currentHits.length > 0 : undefined}
           aria-controls={currentHits.length > 0 ? searchResultsId : undefined}
           aria-activedescendant={activeIndex >= 0 ? resultId(activeIndex) : undefined}
-          placeholder="поиск по всем расшифровкам"
+          placeholder={searchingTranscripts ? "поиск по всем расшифровкам" : "название проекта"}
           class="glass-input w-full rounded-full pl-8 pr-8 py-1.5 text-[13px] placeholder:text-[#9AA0A6]/70"
         />
         {#if query}
@@ -146,7 +170,7 @@
     </div>
 
     <div class="flex-1 overflow-y-auto px-3 py-3 flex flex-col gap-1.5">
-      {#if normalizedQuery.length > 0}
+      {#if searchingTranscripts && normalizedQuery.length > 0}
         <div class="px-2 pb-1 text-[11px] text-[#9AA0A6]">
           {#if !currentResult}
             ищем
@@ -191,8 +215,12 @@
         <div class="py-12 text-center text-[13px] text-[#9AA0A6]">
           сохранённых митапов пока нет
         </div>
+      {:else if visibleProjects.length === 0}
+        <div role="status" class="py-12 text-center text-[13px] text-[#9AA0A6]">
+          проекты не найдены
+        </div>
       {:else}
-        {#each appStore.projects as proj (proj.id)}
+        {#each visibleProjects as proj (proj.id)}
           {@const active = appStore.activeProject?.summary.id === proj.id}
           <div
             class={`group rounded-[16px] border px-3.5 py-3 calm-transition flex items-center justify-between gap-2 ${
