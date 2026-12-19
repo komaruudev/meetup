@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { pickMediaFile } from "../api";
+  import { extractErrorMessage, pickMediaFile, pickMediaFiles } from "../api";
   import { formatRelativeDate, formatTimestamp } from "../format";
   import { appStore } from "../state.svelte";
 
@@ -13,6 +13,21 @@
     const path = await pickMediaFile();
     if (path) {
       await appStore.startMediaTranscription(path);
+    }
+  }
+
+  let pickingFiles = $state(false);
+
+  async function stageFiles() {
+    if (pickingFiles) return;
+    pickingFiles = true;
+    try {
+      const paths = await pickMediaFiles();
+      appStore.stageRecordings(paths, navigator.userAgent.includes("Windows"));
+    } catch (error) {
+      appStore.showToast(extractErrorMessage(error), "error");
+    } finally {
+      pickingFiles = false;
     }
   }
 
@@ -132,6 +147,41 @@
         mp4 · mkv · mov · webm · avi · mp3 · wav · m4a · flac
       </p>
     </div>
+
+    <section aria-label="файлы к расшифровке" class="glass-panel rounded-[24px] p-4">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <h2 class="text-[13px] text-[#E8EAED]">файлы к расшифровке</h2>
+        <button type="button" onclick={stageFiles} disabled={pickingFiles} class="glass-btn-tonal rounded-full px-3 py-1 text-[12px] cursor-pointer disabled:opacity-40">
+          выбрать несколько файлов
+        </button>
+      </div>
+      <p class="mt-1 text-[12px] text-[#9AA0A6]">каждый файл запускается вручную, список хранится до закрытия приложения</p>
+      {#if appStore.stagedRecordings.length > 0}
+        <ul class="mt-2 flex max-h-48 flex-col gap-1 overflow-y-auto" aria-label="подготовленные файлы">
+          {#each appStore.stagedRecordings as recording (recording.path)}
+            <li class="flex items-center gap-2 rounded-xl bg-white/[0.045] px-3 py-1.5">
+              <span class="min-w-0 flex-1 truncate text-[12px] text-[#E8EAED]" title={recording.name}>{recording.name}</span>
+              <button
+                type="button"
+                onclick={() => appStore.startStagedRecording(recording)}
+                disabled={appStore.pipeline.active}
+                aria-label={`расшифровать ${recording.name}`}
+                class="glass-btn-tonal rounded-full px-2.5 py-0.5 text-[12px] cursor-pointer disabled:opacity-40"
+              >расшифровать</button>
+              <button
+                type="button"
+                onclick={() => appStore.removeStagedRecording(recording)}
+                aria-label={`убрать из списка ${recording.name}`}
+                class="shrink-0 rounded-full px-2 py-0.5 text-[12px] text-[#9AA0A6] hover:text-[#E8EAED] cursor-pointer"
+              >×</button>
+            </li>
+          {/each}
+        </ul>
+        <button type="button" onclick={() => appStore.clearStagedRecordings()} class="mt-2 px-2 text-[12px] text-[#9AA0A6] hover:text-[#E8EAED] cursor-pointer">
+          очистить список
+        </button>
+      {/if}
+    </section>
 
     <!-- Quiet recent meetups strip -->
     {#if recentProjects.length > 0}

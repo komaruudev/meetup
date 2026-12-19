@@ -317,6 +317,16 @@ export async function pickMediaFile(): Promise<string | null> {
   return typeof selected === "string" ? selected : null;
 }
 
+export async function pickMediaFiles(): Promise<string[]> {
+  const selected = await open({
+    multiple: true,
+    directory: false,
+    title: "выберите записи для списка",
+    filters: [{ name: "видео и аудио", extensions: SUPPORTED_MEDIA_EXTENSIONS }],
+  });
+  return Array.isArray(selected) ? selected : selected ? [selected] : [];
+}
+
 export async function pickModelsDirectory(defaultPath?: string): Promise<string | null> {
   const selected = await open({
     multiple: false,

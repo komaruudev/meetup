@@ -1,5 +1,5 @@
 import * as api from "./api";
-import { pluralizePasses } from "./format";
+import { isSupportedMediaPath, pluralizePasses } from "./format";
 import type {
   ActiveDownloadState,
   AiModelInfo,
@@ -36,6 +36,7 @@ type TranscriptionRun = {
 };
 
 type SummaryRun = { projectId: string; terminal: boolean };
+type StagedRecording = { path: string; name: string };
 
 const DEFAULT_AI_SETTINGS: AiSettings = {
   baseUrl: "http://127.0.0.1:11434/v1",
@@ -98,6 +99,7 @@ export class MeetupStore {
   models = $state<ScannedModel[]>([]);
   catalog = $state<CatalogModel[]>([]);
   projects = $state<ProjectSummary[]>([]);
+  stagedRecordings = $state.raw<StagedRecording[]>([]);
   projectTitlesSaving = $state.raw<Set<string>>(new Set());
   vocabProfiles = $state<VocabProfile[]>([]);
 
@@ -495,21 +497,48 @@ export class MeetupStore {
     }
   }
 
+  stageRecordings(paths: readonly string[], windows: boolean): void {
+    const key = (path: string) => windows ? path.replace(/\\/g, "/").toLowerCase() : path;
+    const seen = new Set(this.stagedRecordings.map(({ path }) => key(path)));
+    const added: StagedRecording[] = [];
+    for (const path of paths) {
+      if (!isSupportedMediaPath(path) || seen.has(key(path))) continue;
+      const name = path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);
+      if (!name) continue;
+      added.push({ path, name });
+      seen.add(key(path));
+    }
+    if (added.length > 0) this.stagedRecordings = [...this.stagedRecordings, ...added];
+  }
+
+  removeStagedRecording(recording: StagedRecording): void {
+    this.stagedRecordings = this.stagedRecordings.filter((item) => item !== recording);
+  }
+
+  clearStagedRecordings(): void {
+    this.stagedRecordings = [];
+  }
+
+  async startStagedRecording(recording: StagedRecording): Promise<void> {
+    if (this.pipeline.active || !this.stagedRecordings.includes(recording)) return;
+    if (await this.startMediaTranscription(recording.path)) this.removeStagedRecording(recording);
+  }
+
   async startMediaTranscription(
     mediaPath: string,
     existingProjectId?: string,
     newProjectTitle?: string,
-  ): Promise<void> {
-    if (this.pipeline.active) return;
+  ): Promise<boolean> {
+    if (this.pipeline.active) return false;
     if (!this.ffmpeg.found) {
       this.showToast("укажите путь к ffmpeg в настройках", "error");
       this.openSettings("models");
-      return;
+      return false;
     }
     if (!this.hasAsrModel) {
       this.showToast("скачайте модель Orukeet в настройках", "error");
       this.openSettings("models");
-      return;
+      return false;
     }
 
     const run: TranscriptionRun = {
@@ -540,7 +569,7 @@ export class MeetupStore {
         },
         existingProjectId ? undefined : newProjectTitle,
       );
-      if (this.transcriptionRun !== run) return;
+      if (this.transcriptionRun !== run) return false;
 
       run.projectId = project.id;
       this.pipeline.projectId = project.id;
@@ -567,8 +596,9 @@ export class MeetupStore {
       for (const event of pendingEvents) this.handleTranscribeEvent(run, event);
       pendingEvents.length = 0;
       if (!run.done) this.refreshProjectsAfterTranscription(run);
+      return !run.done || run.succeeded;
     } catch (err) {
-      if (this.transcriptionRun !== run) return;
+      if (this.transcriptionRun !== run) return false;
       pendingEvents.length = 0;
       run.done = true;
       run.owner = null;
@@ -576,6 +606,7 @@ export class MeetupStore {
       this.pipeline.active = false;
       this.pipeline.error = message;
       this.showToast(message, "error");
+      return false;
     }
   }
 
