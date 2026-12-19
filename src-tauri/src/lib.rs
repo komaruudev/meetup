@@ -104,6 +104,8 @@ pub fn run() {
             commands::get_project,
             commands::rename_project,
             commands::delete_project,
+            commands::list_project_pins,
+            commands::set_project_pin,
             commands::list_project_bookmarks,
             commands::set_project_bookmark,
             commands::rename_speaker,

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { searchTranscripts } from "../api";
+  import { listProjectPins, searchTranscripts, setProjectPin } from "../api";
   import { formatRelativeDate, formatTimestamp } from "../format";
   import { appStore } from "../state.svelte";
   import type { SearchHit } from "../types";
@@ -12,13 +12,53 @@
   let searchScope = $state<"transcripts" | "titles">("transcripts");
   let normalizedQuery = $derived(query.trim());
   let searchingTranscripts = $derived(searchScope === "transcripts");
+  let pinnedIds = $state.raw<Set<string>>(new Set());
+  let pinsReady = $state(false);
+  let pinError = $state(false);
+  let savingPin = $state(false);
   let visibleProjects = $derived.by(() => {
-    if (searchingTranscripts || !normalizedQuery) return appStore.projects;
-    const needle = normalizedQuery.normalize().toLocaleLowerCase("ru-RU");
-    return appStore.projects.filter((project) =>
-      project.title.normalize().toLocaleLowerCase("ru-RU").includes(needle),
-    );
+    const needle = searchingTranscripts ? "" : normalizedQuery.normalize().toLocaleLowerCase("ru-RU");
+    const projects = needle
+      ? appStore.projects.filter((project) =>
+        project.title.normalize().toLocaleLowerCase("ru-RU").includes(needle))
+      : appStore.projects;
+    if (pinnedIds.size === 0) return projects;
+    return [
+      ...projects.filter((project) => pinnedIds.has(project.id)),
+      ...projects.filter((project) => !pinnedIds.has(project.id)),
+    ];
   });
+
+  $effect(() => {
+    if (!appStore.projectsOpen || pinsReady) return;
+    let active = true;
+    pinError = false;
+    void listProjectPins().then((ids) => {
+      if (!active) return;
+      pinnedIds = new Set(ids);
+      pinsReady = true;
+    }).catch(() => {
+      if (active) pinError = true;
+    });
+    return () => { active = false; };
+  });
+
+  async function togglePin(projectId: string) {
+    if (!pinsReady || savingPin) return;
+    const pinned = !pinnedIds.has(projectId);
+    savingPin = true;
+    try {
+      await setProjectPin(projectId, pinned);
+      const next = new Set(pinnedIds);
+      if (pinned) next.add(projectId);
+      else next.delete(projectId);
+      pinnedIds = next;
+    } catch {
+      appStore.showToast("не удалось обновить закрепление", "error");
+    } finally {
+      savingPin = false;
+    }
+  }
   let result = $state.raw<SearchResult | null>(null);
   let currentResult = $derived(searchingTranscripts && result?.query === normalizedQuery ? result : null);
   let currentHits = $derived(currentResult?.status === "success" ? currentResult.hits : []);
@@ -170,6 +210,9 @@
     </div>
 
     <div class="flex-1 overflow-y-auto px-3 py-3 flex flex-col gap-1.5">
+      {#if pinError && !(searchingTranscripts && normalizedQuery)}
+        <p role="status" class="px-2 text-[11px] text-[#F28B82]">не удалось загрузить закрепления, откройте список снова</p>
+      {/if}
       {#if searchingTranscripts && normalizedQuery.length > 0}
         <div class="px-2 pb-1 text-[11px] text-[#9AA0A6]">
           {#if !currentResult}
@@ -222,6 +265,7 @@
       {:else}
         {#each visibleProjects as proj (proj.id)}
           {@const active = appStore.activeProject?.summary.id === proj.id}
+          {@const pinned = pinnedIds.has(proj.id)}
           <div
             class={`group rounded-[16px] border px-3.5 py-3 calm-transition flex items-center justify-between gap-2 ${
               active
@@ -252,6 +296,19 @@
               </div>
             </button>
 
+            <button
+              type="button"
+              onclick={() => togglePin(proj.id)}
+              disabled={!pinsReady || savingPin}
+              aria-pressed={pinned}
+              title={pinned ? "открепить проект" : "закрепить проект"}
+              aria-label={`закрепление: ${proj.title}`}
+              class="h-7 w-7 rounded-full flex items-center justify-center hover:bg-white/[0.08] text-[#9AA0A6] aria-pressed:text-[#A8C7FA] disabled:opacity-40 calm-transition cursor-pointer shrink-0"
+            >
+              <svg class="h-3.5 w-3.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5 2.5h6l-1 4 2 2.5v1H4V9l2-2.5-1-4ZM8 10v3.5" />
+              </svg>
+            </button>
             <button
               type="button"
               onclick={() => appStore.removeProject(proj.id)}

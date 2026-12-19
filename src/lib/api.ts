@@ -85,6 +85,14 @@ export async function deleteProject(projectId: string): Promise<void> {
   return invoke<void>("delete_project", { projectId });
 }
 
+export async function listProjectPins(): Promise<string[]> {
+  return invoke<string[]>("list_project_pins");
+}
+
+export async function setProjectPin(projectId: string, pinned: boolean): Promise<void> {
+  return invoke<void>("set_project_pin", { projectId, pinned });
+}
+
 export async function listProjectBookmarks(projectId: string): Promise<number[]> {
   return invoke<number[]>("list_project_bookmarks", { projectId });
 }

@@ -344,6 +344,28 @@ pub async fn delete_project(state: State<'_, AppState>, project_id: String) -> C
 }
 
 #[tauri::command]
+pub async fn list_project_pins(state: State<'_, AppState>) -> CmdResult<Vec<String>> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || storage.list_project_pins())
+        .await
+        .map_err(|e| CommandError::new("runtime", e.to_string()))?
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn set_project_pin(
+    state: State<'_, AppState>,
+    project_id: String,
+    pinned: bool,
+) -> CmdResult<()> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || storage.set_project_pin(&project_id, pinned))
+        .await
+        .map_err(|e| CommandError::new("runtime", e.to_string()))?
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
 pub async fn list_project_bookmarks(
     state: State<'_, AppState>,
     project_id: String,

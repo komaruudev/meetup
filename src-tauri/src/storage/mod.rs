@@ -188,6 +188,11 @@ impl Storage {
                 updated_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS project_pins (
+                project_id TEXT PRIMARY KEY NOT NULL,
+                FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+            );
+
             CREATE TABLE IF NOT EXISTS project_bookmarks (
                 project_id TEXT NOT NULL,
                 position_ms INTEGER NOT NULL CHECK (position_ms >= 0),
@@ -732,6 +737,39 @@ impl Storage {
         Ok(())
     }
 
+    /// List the IDs of projects pinned in the recent projects drawer.
+    ///
+    /// # Errors
+    /// Returns an error if the database cannot read the pins.
+    pub fn list_project_pins(&self) -> AppResult<Vec<String>> {
+        let conn = self.connect()?;
+        let mut statement =
+            conn.prepare("SELECT project_id FROM project_pins ORDER BY project_id")?;
+        let rows = statement.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Set a project's pin without updating its recency timestamp.
+    ///
+    /// # Errors
+    /// Returns an error if writing the pin fails.
+    pub fn set_project_pin(&self, project_id: &str, pinned: bool) -> AppResult<()> {
+        let conn = self.connect()?;
+        if pinned {
+            conn.execute(
+                "INSERT INTO project_pins (project_id) VALUES (?1)
+                 ON CONFLICT (project_id) DO NOTHING",
+                params![project_id],
+            )?;
+        } else {
+            conn.execute(
+                "DELETE FROM project_pins WHERE project_id = ?1",
+                params![project_id],
+            )?;
+        }
+        Ok(())
+    }
+
     fn read_project_bookmarks(conn: &Connection, project_id: &str) -> AppResult<Vec<i64>> {
         let mut statement = conn.prepare(
             "SELECT position_ms FROM project_bookmarks WHERE project_id = ?1 ORDER BY position_ms",
@@ -1145,6 +1183,38 @@ fn sanitize_fts_query(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_pins_persist_without_affecting_recency() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("meetup.db");
+        let models_dir = dir.path().join("models");
+        let storage = Storage::open(&db_path, &models_dir)?;
+        let first = storage.create_project("first", "first.mp4", 30_000, None, None, None)?;
+        let second = storage.create_project("second", "second.mp4", 30_000, None, None, None)?;
+        storage.connect()?.execute(
+            "UPDATE projects SET updated_at = 1 WHERE id = ?1",
+            params![first.id],
+        )?;
+
+        storage.set_project_pin(&first.id, true)?;
+        storage.set_project_pin(&first.id, true)?;
+        assert!(storage.set_project_pin("missing", true).is_err());
+
+        let reopened = Storage::open(&db_path, &models_dir)?;
+        assert_eq!(reopened.list_project_pins()?, [first.id.as_str()]);
+        let detail = reopened
+            .get_project(&first.id)?
+            .ok_or_else(|| MeetupError::InvalidInput("project should exist".to_string()))?;
+        assert_eq!(detail.summary.updated_at, 1);
+
+        reopened.set_project_pin(&second.id, true)?;
+        reopened.set_project_pin(&first.id, false)?;
+        assert_eq!(reopened.list_project_pins()?, [second.id.as_str()]);
+        reopened.delete_project(&second.id)?;
+        assert_eq!(reopened.list_project_pins()?, [] as [String; 0]);
+        Ok(())
+    }
 
     #[test]
     fn project_bookmarks_persist_and_follow_project_lifecycle() -> AppResult<()> {
