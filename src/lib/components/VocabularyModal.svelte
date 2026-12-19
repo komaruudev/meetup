@@ -14,6 +14,7 @@
   let nameDraft = $state("");
   let textDraft = $state("");
   let enabledDraft = $state(true);
+  let exporting = $state(false);
 
   let selectedProfile = $derived(
     appStore.vocabProfiles.find((p) => p.id === selectedId) ?? null,
@@ -112,15 +113,19 @@
   }
 
   async function handleExport() {
-    if (!selectedId) return;
+    const profile = selectedProfile;
+    if (!profile || exporting) return;
+    const { id, name } = profile;
+    exporting = true;
     try {
-      const dest = await pickVocabExportFile(nameDraft || "vocabulary");
+      const dest = await pickVocabExportFile(name || "vocabulary");
       if (!dest) return;
-      await handleSave();
-      await exportVocabFile(selectedId, dest);
+      await exportVocabFile(id, dest);
       appStore.showToast("словарь экспортирован", "success");
     } catch (err) {
       appStore.showToast(extractErrorMessage(err), "error");
+    } finally {
+      exporting = false;
     }
   }
 
@@ -305,9 +310,11 @@
                 <button
                   type="button"
                   onclick={handleExport}
-                  class="glass-chip rounded-full px-3.5 py-1.5 text-[12px] text-[#E8EAED] cursor-pointer"
+                  disabled={exporting}
+                  title="несохранённые изменения не попадают в файл"
+                  class="glass-chip rounded-full px-3.5 py-1.5 text-[12px] text-[#E8EAED] cursor-pointer disabled:opacity-40"
                 >
-                  экспорт
+                  экспорт сохранённого
                 </button>
                 <button
                   type="button"
