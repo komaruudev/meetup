@@ -198,6 +198,38 @@ fn resolve_ffprobe_sibling(ffmpeg: &Path) -> Option<PathBuf> {
         .map(|_| fallback)
 }
 
+const FFPROBE_BUDGET: Duration = Duration::from_secs(10);
+
+async fn collect_probe_output(
+    mut child: tokio::process::Child,
+    budget: Duration,
+) -> AppResult<(std::process::ExitStatus, Vec<u8>)> {
+    let pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| MeetupError::Media("не удалось открыть поток ffprobe".to_string()))?;
+    let mut pipe = pipe.take(4096);
+    let mut output = Vec::with_capacity(64);
+    let result = tokio::time::timeout(budget, async {
+        tokio::try_join!(pipe.read_to_end(&mut output), child.wait())
+    })
+    .await;
+    match result {
+        Ok(Ok((_, status))) => Ok((status, output)),
+        other => {
+            drop(pipe);
+            let _ = child.kill().await;
+            if let Ok(Err(error)) = other {
+                Err(MeetupError::Media(format!(
+                    "не удалось прочитать вывод ffprobe: {error}"
+                )))
+            } else {
+                Err(MeetupError::Media("ffprobe не ответил вовремя".to_string()))
+            }
+        }
+    }
+}
+
 /// Probe media container duration in milliseconds via `ffprobe` (hidden process on Windows).
 ///
 /// # Errors
@@ -215,21 +247,23 @@ pub async fn probe_duration_ms(ffprobe_path: &str, media_path: impl AsRef<Path>)
     .arg(media_path.as_ref())
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
-    .stderr(Stdio::null());
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
     configure_hidden_command(&mut cmd);
 
-    let output = cmd
-        .output()
-        .await
+    let child = cmd
+        .spawn()
         .map_err(|e| MeetupError::Media(format!("не удалось запустить ffprobe: {e}")))?;
 
-    if !output.status.success() {
+    let (status, stdout) = collect_probe_output(child, FFPROBE_BUDGET).await?;
+
+    if !status.success() {
         return Err(MeetupError::Media(
             "ffprobe не смог определить длительность файла".to_string(),
         ));
     }
 
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = String::from_utf8_lossy(&stdout);
     let secs: f64 = text
         .trim()
         .parse()
@@ -464,6 +498,30 @@ mod tests {
 #[cfg(test)]
 mod relink_tests {
     use super::*;
+
+    #[test]
+    fn ffprobe_wait_fixture() {
+        if std::env::var_os("MEETUP_TEST_STALLED_PROBE").is_some() {
+            std::thread::sleep(Duration::from_secs(20));
+        }
+    }
+
+    #[tokio::test]
+    async fn duration_probe_times_out_a_silent_process() -> AppResult<()> {
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .args(["--exact", "media::relink_tests::ffprobe_wait_fixture"])
+            .env("MEETUP_TEST_STALLED_PROBE", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        configure_hidden_command(&mut command);
+        let child = command.spawn()?;
+        let result = collect_probe_output(child, Duration::from_millis(100)).await;
+        assert!(matches!(result, Err(MeetupError::Media(_))));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn stderr_drain_keeps_only_a_bounded_prefix() {
