@@ -12,6 +12,7 @@ const vite = await createServer({
 after(() => vite.close());
 
 const { sortProjectRows } = await vite.ssrLoadModule("/src/lib/project-order.ts");
+const { recordingKind, SUPPORTED_MEDIA_EXTENSIONS } = await vite.ssrLoadModule("/src/lib/format.ts");
 
 const rows = [
   { id: "ten", title: "Встреча 10", durationMs: 2000 },
@@ -27,6 +28,16 @@ test("keeps pinned projects first and orders titles naturally and stably", () =>
   assert.deepEqual(ids(sortProjectRows(rows, pins, "recent")), ["ten", "two", "unknown", "bad", "same"]);
   assert.deepEqual(ids(sortProjectRows(rows, pins, "title")), ["two", "ten", "unknown", "bad", "same"]);
   assert.deepEqual(ids(rows), ["ten", "unknown", "two", "bad", "same"]);
+});
+
+test("classifies supported media by the final filename extension", () => {
+  assert.equal(recordingKind("C:\\meetups\\запись.OPUS"), "audio");
+  assert.equal(recordingKind("/home/user.v1/recording.WEBM"), "video");
+  assert.equal(recordingKind("/home/archive.mp4/recording"), "unknown");
+  assert.equal(recordingKind(""), "unknown");
+  assert.equal(recordingKind(".wav"), "unknown");
+  assert.equal(recordingKind("capture.bin"), "unknown");
+  assert.ok(SUPPORTED_MEDIA_EXTENSIONS.every((extension) => recordingKind(`recording.${extension}`) !== "unknown"));
 });
 
 test("places unknown durations last in each group in either direction", () => {

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { listProjectPins, searchTranscripts, setProjectPin } from "../api";
-  import { formatRelativeDate, formatTimestamp } from "../format";
+  import { formatRelativeDate, formatTimestamp, recordingKind, type RecordingKind } from "../format";
   import { sortProjectRows, type ProjectOrder } from "../project-order";
   import { appStore } from "../state.svelte";
   import type { SearchHit } from "../types";
@@ -12,6 +12,8 @@
   let query = $state("");
   let searchScope = $state<"transcripts" | "titles">("transcripts");
   let summaryFilter = $state<"all" | "ready" | "missing">("all");
+  let mediaFilter = $state<"all" | RecordingKind>("all");
+  let hasProjectFilters = $derived(summaryFilter !== "all" || mediaFilter !== "all");
   let projectOrder = $state<ProjectOrder>("recent");
   let normalizedQuery = $derived(query.trim());
   let searchingTranscripts = $derived(searchScope === "transcripts");
@@ -21,9 +23,10 @@
   let savingPin = $state(false);
   let visibleProjects = $derived.by(() => {
     const needle = searchingTranscripts ? "" : normalizedQuery.normalize().toLocaleLowerCase("ru-RU");
-    const projects = needle || summaryFilter !== "all"
+    const projects = needle || hasProjectFilters
       ? appStore.projects.filter((project) => {
         if (summaryFilter !== "all" && project.hasAiSummary !== (summaryFilter === "ready")) return false;
+        if (mediaFilter !== "all" && recordingKind(project.mediaPath) !== mediaFilter) return false;
         return !needle || project.title.normalize().toLocaleLowerCase("ru-RU").includes(needle);
       })
       : appStore.projects;
@@ -233,6 +236,18 @@
           <option value="shortest">сначала короткие</option>
           <option value="longest">сначала длинные</option>
         </select>
+        <label for="project-media-type" class="text-[11px] text-[#9AA0A6]">тип файла</label>
+        <select
+          id="project-media-type"
+          bind:value={mediaFilter}
+          title="тип определяется по расширению файла"
+          class="glass-input rounded-full px-2.5 py-1 text-[12px] cursor-pointer"
+        >
+          <option value="all">все типы</option>
+          <option value="audio">аудио</option>
+          <option value="video">видео</option>
+          <option value="unknown">другой тип</option>
+        </select>
       </div>
     {/if}
 
@@ -287,10 +302,10 @@
         </div>
       {:else if visibleProjects.length === 0}
         <div role="status" class="py-12 text-center text-[13px] text-[#9AA0A6]">
-          {summaryFilter === "all" ? "проекты не найдены" : "нет проектов по этим условиям"}
-          {#if summaryFilter !== "all"}
-            <button type="button" onclick={() => (summaryFilter = "all")} class="mx-auto mt-2 block text-[12px] text-[#A8C7FA] cursor-pointer">
-              сбросить фильтр саммари
+          {hasProjectFilters ? "нет проектов по этим условиям" : "проекты не найдены"}
+          {#if hasProjectFilters}
+            <button type="button" onclick={() => { summaryFilter = "all"; mediaFilter = "all"; }} class="mx-auto mt-2 block text-[12px] text-[#A8C7FA] cursor-pointer">
+              сбросить фильтры
             </button>
           {/if}
         </div>

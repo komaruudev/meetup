@@ -253,20 +253,20 @@ export function addVocabularySuggestion(
   return { status: "added", text: draft + separator + formatVocabText([suggestion]) };
 }
 
-export const SUPPORTED_MEDIA_EXTENSIONS = [
-  "mp4",
-  "mkv",
-  "mov",
-  "webm",
-  "avi",
-  "m4v",
-  "mp3",
-  "wav",
-  "m4a",
-  "flac",
-  "ogg",
-  "opus",
-];
+const VIDEO_MEDIA_EXTENSIONS = ["mp4", "mkv", "mov", "webm", "avi", "m4v"];
+const AUDIO_MEDIA_EXTENSIONS = ["mp3", "wav", "m4a", "flac", "ogg", "opus"];
+export const SUPPORTED_MEDIA_EXTENSIONS = [...VIDEO_MEDIA_EXTENSIONS, ...AUDIO_MEDIA_EXTENSIONS];
+
+export type RecordingKind = "audio" | "video" | "unknown";
+
+export function recordingKind(path: string): RecordingKind {
+  const name = path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);
+  if (name.lastIndexOf(".") <= 0) return "unknown";
+  const extension = mediaExtension(name);
+  if (AUDIO_MEDIA_EXTENSIONS.includes(extension)) return "audio";
+  if (VIDEO_MEDIA_EXTENSIONS.includes(extension)) return "video";
+  return "unknown";
+}
 
 export function isSupportedMediaPath(path: string): boolean {
   return SUPPORTED_MEDIA_EXTENSIONS.includes(mediaExtension(path));
