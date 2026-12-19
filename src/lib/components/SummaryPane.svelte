@@ -151,7 +151,11 @@
   );
 
   let canRunPasses = $derived(hasSegments && !appStore.pipeline.active);
-  let canSummarize = $derived(hasSegments && !appStore.summaryStreaming && !editingSavedSummary && !savingSummaryEdit && !savingTask);
+  let waitingForTranscript = $derived(
+    appStore.pipeline.active && appStore.pipeline.mode === "transcribe" &&
+    appStore.pipeline.projectId === activeProject?.summary.id,
+  );
+  let canSummarize = $derived(hasSegments && !waitingForTranscript && !appStore.summaryStreaming && !editingSavedSummary && !savingSummaryEdit && !savingTask);
 
   // Gently keep viewport pinned near bottom while streaming tokens if user hasn't scrolled far up
   $effect(() => {

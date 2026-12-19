@@ -545,12 +545,13 @@ export class MeetupStore {
         this.clearSegmentLoop();
         this.referenceOrigin = null;
         this.clearSeekRequest();
+        const previous = this.activeProject?.summary.id === project.id ? this.activeProject : null;
         this.activeProject = {
           summary: project,
-          speakers: [],
+          speakers: previous ? [...previous.speakers] : [],
           segments: [],
-          passes: [],
-          aiSummary: null,
+          passes: previous?.passes ?? [],
+          aiSummary: previous?.aiSummary ?? null,
         };
         run.owner = this.activeProject;
         this.durationMs = project.durationMs;
@@ -616,19 +617,17 @@ export class MeetupStore {
       case "completed": {
         run.done = true;
         run.succeeded = true;
-        this.pipeline.active = false;
         this.pipeline.stage = "completed";
         this.pipeline.percent = 100;
         this.pipeline.speedXrt = ev.data.speedXrt;
         this.pipeline.deviceLabel = ev.data.deviceLabel;
         const view = this.activeProject;
         if (view?.summary.id === ev.data.projectId) {
-          if (view !== run.owner) void this.refreshReopenedTranscript(run, view);
           view.summary.durationMs = ev.data.durationMs;
           view.summary.deviceLabel = ev.data.deviceLabel;
           view.summary.segmentCount = ev.data.totalSegments;
         }
-        run.owner = null;
+        this.settleDisplayedTranscript(run, true);
         this.showToast(
           `расшифровка завершена · ${ev.data.speedXrt.toFixed(1)}xRT`,
           "success",
@@ -639,16 +638,14 @@ export class MeetupStore {
 
       case "cancelled":
         run.done = true;
-        run.owner = null;
-        this.pipeline.active = false;
+        this.settleDisplayedTranscript(run, false);
         this.pipeline.stage = "";
         this.showToast("расшифровка остановлена", "info");
         break;
 
       case "failed":
         run.done = true;
-        run.owner = null;
-        this.pipeline.active = false;
+        this.settleDisplayedTranscript(run, false);
         this.pipeline.error = ev.data.message;
         this.showToast(ev.data.message, "error");
         break;
@@ -662,16 +659,38 @@ export class MeetupStore {
     }).catch(() => undefined);
   }
 
-  private async refreshReopenedTranscript(run: TranscriptionRun, view: ProjectDetail): Promise<void> {
+  private settleDisplayedTranscript(run: TranscriptionRun, succeeded: boolean): void {
+    const view = this.activeProject;
+    const owner = run.owner;
+    run.owner = null;
+    if (view && view.summary.id === run.projectId && (succeeded || view === owner)) {
+      void this.refreshPersistedTranscript(run, view);
+    } else {
+      this.pipeline.active = false;
+    }
+  }
+
+  private async refreshPersistedTranscript(run: TranscriptionRun, view: ProjectDetail): Promise<void> {
+    const priorSummary = view.aiSummary;
     try {
       const detail = await api.getProject(view.summary.id);
       if (!detail || this.transcriptionRun !== run || this.activeProject !== view) return;
       view.segments = detail.segments;
       view.speakers = detail.speakers;
+      view.passes = detail.passes;
+      view.summary.segmentCount = detail.summary.segmentCount;
+      view.summary.speakerCount = detail.summary.speakerCount;
+      view.summary.extraPassCount = detail.summary.extraPassCount;
+      if (view.aiSummary === priorSummary) {
+        view.aiSummary = detail.aiSummary;
+        view.summary.hasAiSummary = detail.summary.hasAiSummary;
+      }
     } catch {
       if (this.transcriptionRun === run && this.activeProject === view) {
-        this.showToast("откройте проект снова, чтобы увидеть готовую расшифровку", "info");
+        this.showToast("откройте проект снова, чтобы загрузить сохранённую расшифровку", "info");
       }
+    } finally {
+      if (this.transcriptionRun === run) this.pipeline.active = false;
     }
   }
 
@@ -914,6 +933,8 @@ export class MeetupStore {
       return;
     }
     if (this.summaryRun || this.summaryEdits.has(this.activeProject.summary.id)) return;
+    if (this.pipeline.active && this.pipeline.mode === "transcribe" &&
+        this.pipeline.projectId === this.activeProject.summary.id) return;
 
     const projectId = this.activeProject.summary.id;
     const run: SummaryRun = { projectId, terminal: false };
