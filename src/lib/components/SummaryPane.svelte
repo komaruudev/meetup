@@ -10,6 +10,9 @@
   let searchOpen = $state(false);
   let searchQuery = $state("");
   let matchIndex = $state(-1);
+  let summaryEditor = $state.raw<{ projectId: string; expected: string } | null>(null);
+  let summaryDraft = $state("");
+  let savingSummaryEdit = $state(false);
 
   let activeProject = $derived(appStore.activeProject);
   let hasSegments = $derived((activeProject?.segments.length ?? 0) > 0);
@@ -31,6 +34,34 @@
     appStore.summaryFailure?.projectId === activeProject?.summary.id ? appStore.summaryFailure?.message : undefined,
   );
   let savedMarkdown = $derived(isStreamingThisProject ? null : activeProject?.aiSummary?.contentMd ?? null);
+  let editingSavedSummary = $derived(
+    summaryEditor !== null && summaryEditor.projectId === activeProject?.summary.id && !isStreamingThisProject,
+  );
+
+  $effect.pre(() => {
+    if (summaryEditor && !editingSavedSummary) summaryEditor = null;
+  });
+
+  function startSummaryEdit() {
+    const id = activeProject?.summary.id;
+    if (!id || !savedMarkdown || savingSummaryEdit) return;
+    summaryDraft = savedMarkdown;
+    summaryEditor = { projectId: id, expected: savedMarkdown };
+  }
+
+  async function saveSummaryEdit(event: SubmitEvent) {
+    event.preventDefault();
+    const editor = summaryEditor;
+    const draft = summaryDraft;
+    if (!editor || !editingSavedSummary || savingSummaryEdit || !draft.trim() || draft === editor.expected) return;
+    savingSummaryEdit = true;
+    try {
+      const saved = await appStore.editSavedSummary(editor.projectId, editor.expected, draft);
+      if (saved && summaryEditor === editor) summaryEditor = null;
+    } finally {
+      savingSummaryEdit = false;
+    }
+  }
   let outline = $derived(savedMarkdown ? getMarkdownHeadings(blocks) : []);
   let outlineSource = $derived(JSON.stringify([activeProject?.summary.id, savedMarkdown]));
   let searchMatches = $derived(searchOpen && savedMarkdown ? findSummaryMatches(blocks, searchQuery) : []);
@@ -76,7 +107,7 @@
   );
 
   let canRunPasses = $derived(hasSegments && !appStore.pipeline.active);
-  let canSummarize = $derived(hasSegments && !appStore.summaryStreaming);
+  let canSummarize = $derived(hasSegments && !appStore.summaryStreaming && !editingSavedSummary && !savingSummaryEdit);
 
   // Gently keep viewport pinned near bottom while streaming tokens if user hasn't scrolled far up
   $effect(() => {
@@ -451,6 +482,12 @@
           {#if activeProject?.aiSummary && !isStreamingThisProject}
             <button
               type="button"
+              onclick={startSummaryEdit}
+              disabled={editingSavedSummary || savingSummaryEdit}
+              class="glass-chip rounded-full px-3 py-1 text-[12px] text-[#E8EAED] cursor-pointer disabled:opacity-40"
+            >править саммари</button>
+            <button
+              type="button"
               onclick={() => appStore.exportProjectSummary("md")}
               class="glass-chip rounded-full px-3 py-1 text-[12px] text-[#E8EAED] cursor-pointer flex items-center gap-1.5"
             >
@@ -473,6 +510,23 @@
           {/if}
         </div>
       </div>
+
+      {#if editingSavedSummary}
+        <form onsubmit={saveSummaryEdit} class="mb-3 max-w-[68ch] flex flex-col gap-2 rounded-[16px] border border-white/[0.08] p-3">
+          <label for="summary-markdown-draft" class="text-[12px] text-[#9AA0A6]">саммари в Markdown</label>
+          <textarea
+            id="summary-markdown-draft"
+            bind:value={summaryDraft}
+            disabled={savingSummaryEdit}
+            rows="8"
+            class="glass-input w-full resize-y rounded-xl p-3 text-[13px]"
+          ></textarea>
+          <div class="flex flex-wrap gap-2">
+            <button type="submit" disabled={savingSummaryEdit || !summaryDraft.trim() || summaryDraft === summaryEditor?.expected} class="glass-btn-tonal rounded-full px-3 py-1 text-[12px] disabled:opacity-40">сохранить</button>
+            <button type="button" onclick={() => (summaryEditor = null)} disabled={savingSummaryEdit} class="px-2 py-1 text-[12px] text-[#9AA0A6] disabled:opacity-40">отменить</button>
+          </div>
+        </form>
+      {/if}
 
       {#if outline.length >= 2}
         <div class="mb-3 max-w-[68ch]">

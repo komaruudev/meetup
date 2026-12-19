@@ -1441,6 +1441,41 @@ impl Storage {
         Self::query_project_summary(&conn, project_id)
     }
 
+    /// Save a local Markdown edit only if the saved text still matches the editor's source.
+    ///
+    /// # Errors
+    /// Returns an error if the content is invalid, stale, or cannot be saved.
+    pub fn edit_project_summary(
+        &self,
+        project_id: &str,
+        expected: &str,
+        replacement: &str,
+    ) -> AppResult<ProjectSummaryRecord> {
+        if replacement.trim().is_empty() || replacement.len() > 512 * 1024 {
+            return Err(MeetupError::InvalidInput(
+                "саммари должно быть непустым и не больше 512 КБ".to_string(),
+            ));
+        }
+        let mut connection = self.connect()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let updated_at = Utc::now().timestamp();
+        let changed = transaction.execute(
+            "UPDATE project_summaries SET content_md = ?3, updated_at = ?4
+             WHERE project_id = ?1 AND content_md = ?2",
+            params![project_id, expected, replacement, updated_at],
+        )?;
+        if changed != 1 {
+            return Err(MeetupError::InvalidInput(
+                "саммари изменилось или недоступно, откройте его снова".to_string(),
+            ));
+        }
+        let record = Self::query_project_summary(&transaction, project_id)?
+            .ok_or_else(|| MeetupError::InvalidInput("саммари не найдено".to_string()))?;
+        transaction.commit()?;
+        Ok(record)
+    }
+
     fn query_project_summary(
         conn: &Connection,
         project_id: &str,
@@ -1508,6 +1543,50 @@ fn sanitize_fts_query(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_edit_is_scoped_and_preserves_generation_metadata() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("test.db");
+        let models = dir.path().join("models");
+        let storage = Storage::open(&db_path, &models)?;
+        let project = storage.create_project("test", "test.mp4", 1000, None, None, None)?;
+        let original = ProjectSummaryRecord {
+            project_id: project.id.clone(),
+            model_name: "test-model".to_string(),
+            preset: "technical_deep_dive".to_string(),
+            include_extra_passes: true,
+            custom_instructions: Some("fixture".to_string()),
+            content_md: "# old".to_string(),
+            created_at: 20,
+            updated_at: 30,
+        };
+        storage.save_project_summary(&original)?;
+        assert!(storage
+            .edit_project_summary("other", "# old", "# new")
+            .is_err());
+        assert!(storage
+            .edit_project_summary(&project.id, "# old", "   ")
+            .is_err());
+        let oversized = "x".repeat(512 * 1024 + 1);
+        assert!(storage
+            .edit_project_summary(&project.id, "# old", &oversized)
+            .is_err());
+        let edited = storage.edit_project_summary(&project.id, "# old", "# new\n\n[00:02]")?;
+        assert_eq!(edited.content_md, "# new\n\n[00:02]");
+        assert_eq!(edited.created_at, original.created_at);
+        assert!(edited.updated_at > original.updated_at);
+        assert_eq!(edited.model_name, original.model_name);
+        assert_eq!(edited.preset, original.preset);
+        assert_eq!(edited.custom_instructions, original.custom_instructions);
+        assert!(edited.include_extra_passes);
+        assert!(storage
+            .edit_project_summary(&project.id, "# old", "# stale")
+            .is_err());
+        let reopened = Storage::open(&db_path, &models)?;
+        assert_eq!(reopened.get_project_summary(&project.id)?, Some(edited));
+        Ok(())
+    }
 
     #[test]
     fn project_reads_keep_one_snapshot_across_a_second_connection_commit() -> AppResult<()> {

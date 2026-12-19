@@ -134,6 +134,7 @@ pub fn run() {
             commands::export_multipass_bundle,
             commands::summarize_project,
             commands::cancel_summarization,
+            commands::edit_project_summary,
             commands::export_summary,
         ]);
 

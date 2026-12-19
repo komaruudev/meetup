@@ -1189,6 +1189,22 @@ pub fn cancel_summarization(state: State<'_, AppState>) -> bool {
 }
 
 #[tauri::command]
+pub async fn edit_project_summary(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    replacement: String,
+) -> CmdResult<ProjectSummaryRecord> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || {
+        storage.edit_project_summary(&project_id, &expected, &replacement)
+    })
+    .await
+    .map_err(|e| CommandError::new("runtime", e.to_string()))?
+    .map_err(CommandError::from)
+}
+
+#[tauri::command]
 pub async fn export_summary(
     state: State<'_, AppState>,
     project_id: String,

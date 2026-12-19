@@ -284,6 +284,14 @@ export async function cancelSummarization(): Promise<boolean> {
   return invoke<boolean>("cancel_summarization");
 }
 
+export async function editProjectSummary(
+  projectId: string,
+  expected: string,
+  replacement: string,
+): Promise<ProjectSummaryRecord> {
+  return invoke<ProjectSummaryRecord>("edit_project_summary", { projectId, expected, replacement });
+}
+
 export async function exportSummary(
   projectId: string,
   format: SummaryExportFormat,

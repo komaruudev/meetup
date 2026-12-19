@@ -143,6 +143,7 @@ export class MeetupStore {
   summaryStreamModel = $state<string | null>(null);
   summaryFailure = $state.raw<{ projectId: string; message: string } | null>(null);
   private summaryRun: SummaryRun | null = null;
+  private summaryEdits = new Set<string>();
 
   // Modals / drawers
   settingsOpen = $state(false);
@@ -877,7 +878,7 @@ export class MeetupStore {
       this.openSettings("ai");
       return;
     }
-    if (this.summaryRun) return;
+    if (this.summaryRun || this.summaryEdits.has(this.activeProject.summary.id)) return;
 
     const projectId = this.activeProject.summary.id;
     const run: SummaryRun = { projectId, terminal: false };
@@ -934,13 +935,28 @@ export class MeetupStore {
     }
   }
 
-  private applySummaryResult(record: ProjectSummaryRecord): void {
+  async editSavedSummary(projectId: string, expected: string, replacement: string): Promise<boolean> {
+    if (this.activeProject?.summary.id !== projectId || this.summaryStreamingProjectId === projectId || this.summaryEdits.has(projectId)) return false;
+    this.summaryEdits.add(projectId);
+    try {
+      const record = await api.editProjectSummary(projectId, expected, replacement);
+      this.applySummaryResult(record, "саммари сохранено");
+      return true;
+    } catch (error) {
+      if (this.activeProject?.summary.id === projectId) this.showToast(api.extractErrorMessage(error), "error");
+      return false;
+    } finally {
+      this.summaryEdits.delete(projectId);
+    }
+  }
+
+  private applySummaryResult(record: ProjectSummaryRecord, message = "саммари готово"): void {
     const id = record.projectId;
     if (this.pendingProjectOpen?.projectId === id) this.pendingProjectOpen.savedSummary = record;
     if (this.activeProject?.summary.id === id) {
       this.activeProject.aiSummary = record;
       this.activeProject.summary.hasAiSummary = true;
-      this.showToast("саммари готово", "success");
+      this.showToast(message, "success");
     }
     this.projects = this.projects.map((project) =>
       project.id === id ? { ...project, hasAiSummary: true } : project,
