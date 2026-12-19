@@ -82,6 +82,7 @@ export class MeetupStore {
 
   // Active workspace project
   activeProject = $state<ProjectDetail | null>(null);
+  private pendingProjectOpen: { projectId: string } | null = null;
   rightPaneView = $state<RightPaneView>("transcript");
 
   // Video playback state
@@ -203,11 +204,17 @@ export class MeetupStore {
   }
 
   closeWorkspace(): void {
+    this.pendingProjectOpen = null;
+    this.resetWorkspace();
+  }
+
+  private resetWorkspace(): void {
     this.activeProject = null;
     this.rightPaneView = "transcript";
     this.currentTimeMs = 0;
     this.durationMs = 0;
     this.isPlaying = false;
+    this.seekRequestMs = null;
     this.searchQuery = "";
     this.summaryError = null;
     this.lastBundlePath = null;
@@ -224,8 +231,11 @@ export class MeetupStore {
   }
 
   async openProject(projectId: string, jumpToMs?: number): Promise<void> {
+    const request = { projectId };
+    this.pendingProjectOpen = request;
     try {
       const detail = await api.getProject(projectId);
+      if (this.pendingProjectOpen !== request) return;
       if (!detail) {
         this.showToast("проект не найден", "error");
         return;
@@ -245,11 +255,13 @@ export class MeetupStore {
         this.extraPassesEnabled = true;
         this.summaryIncludeExtraPasses = true;
       }
-      if (jumpToMs !== undefined) {
-        this.seekRequestMs = jumpToMs;
-      }
+      this.seekRequestMs = jumpToMs ?? null;
     } catch (err) {
-      this.showToast(api.extractErrorMessage(err), "error");
+      if (this.pendingProjectOpen === request) {
+        this.showToast(api.extractErrorMessage(err), "error");
+      }
+    } finally {
+      if (this.pendingProjectOpen === request) this.pendingProjectOpen = null;
     }
   }
 
@@ -257,8 +269,11 @@ export class MeetupStore {
     try {
       await api.deleteProject(projectId);
       this.projects = this.projects.filter((p) => p.id !== projectId);
+      if (this.pendingProjectOpen?.projectId === projectId) {
+        this.pendingProjectOpen = null;
+      }
       if (this.activeProject?.summary.id === projectId) {
-        this.closeWorkspace();
+        this.resetWorkspace();
       }
       this.showToast("проект удалён", "info");
     } catch (err) {
