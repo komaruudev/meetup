@@ -33,6 +33,9 @@ type TranscriptionRun = {
   done: boolean;
   succeeded: boolean;
   listRefresh: number;
+  stoppable: boolean;
+  stopRequested: boolean;
+  stopSent: boolean;
 };
 
 type SummaryRun = { projectId: string; terminal: boolean };
@@ -544,6 +547,7 @@ export class MeetupStore {
 
     const run: TranscriptionRun = {
       projectId: null, owner: null, done: false, succeeded: false, listRefresh: 0,
+      stoppable: false, stopRequested: false, stopSent: false,
     };
     const pendingEvents: TranscribeEvent[] = [];
     this.transcriptionRun = run;
@@ -555,7 +559,7 @@ export class MeetupStore {
       active: true,
       mode: "transcribe",
       projectId: existingProjectId ?? null,
-      stage: "extracting_audio",
+      stage: "preparing_audio",
       deviceLabel: "FFmpeg",
     };
 
@@ -573,6 +577,8 @@ export class MeetupStore {
       if (this.transcriptionRun !== run) return false;
 
       run.projectId = project.id;
+      run.stoppable = true;
+      if (run.stopRequested) void this.sendPrimaryStop(run);
       this.pipeline.projectId = project.id;
       if (this.workspaceChoice === choice) {
         this.rightPaneView = "transcript";
@@ -605,13 +611,26 @@ export class MeetupStore {
       run.owner = null;
       const message = api.extractErrorMessage(err);
       this.pipeline.active = false;
-      this.pipeline.error = message;
-      this.showToast(message, "error");
+      if (err && typeof err === "object" && "code" in err && err.code === "cancelled") {
+        this.pipeline.stage = "";
+        this.showToast("расшифровка остановлена", "info");
+      } else {
+        this.pipeline.error = message;
+        this.showToast(message, "error");
+      }
       return false;
     }
   }
 
   async stopTranscription(): Promise<void> {
+    const run = this.transcriptionRun;
+    if (this.pipeline.mode === "transcribe" && run) {
+      if (!this.pipeline.active || run.done || run.stopRequested) return;
+      run.stopRequested = true;
+      if (run.stoppable) await this.sendPrimaryStop(run);
+      else this.showToast("остановка запрошена", "info");
+      return;
+    }
     try {
       await api.cancelTranscription();
       this.showToast(
@@ -625,12 +644,36 @@ export class MeetupStore {
     }
   }
 
+  private async sendPrimaryStop(run: TranscriptionRun): Promise<void> {
+    if (this.transcriptionRun !== run || run.done || !run.stoppable || run.stopSent) return;
+    run.stopSent = true;
+    try {
+      const sent = await api.cancelTranscription();
+      if (this.transcriptionRun !== run || run.done) return;
+      if (!sent) {
+        run.stopSent = false;
+        run.stopRequested = false;
+        this.showToast("не удалось остановить расшифровку", "error");
+      }
+    } catch (error) {
+      if (this.transcriptionRun === run && !run.done) {
+        run.stopSent = false;
+        run.stopRequested = false;
+        this.showToast(api.extractErrorMessage(error), "error");
+      }
+    }
+  }
+
   private handleTranscribeEvent(run: TranscriptionRun, ev: TranscribeEvent): void {
     if (run.done || this.transcriptionRun !== run) return;
     if ("projectId" in ev.data && ev.data.projectId !== run.projectId) return;
 
     switch (ev.event) {
       case "stage":
+        if (ev.data.stage === "preparing_audio") {
+          run.stoppable = true;
+          if (run.stopRequested) void this.sendPrimaryStop(run);
+        }
         this.pipeline.stage = ev.data.stage;
         this.pipeline.deviceLabel = ev.data.deviceLabel;
         if (ev.data.notice) {

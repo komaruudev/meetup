@@ -119,6 +119,8 @@ export function formatRelativeDate(unixSec: number): string {
 
 export function stageLabel(stage: string): string {
   switch (stage) {
+    case "preparing_audio":
+      return "подготовка записи";
     case "extracting_audio":
       return "извлечение звука";
     case "loading_model":

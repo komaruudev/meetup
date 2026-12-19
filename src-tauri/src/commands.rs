@@ -77,6 +77,18 @@ impl AppState {
         *guard = job;
     }
 
+    fn begin_active_job(&self, job: ActiveTranscription) {
+        let previous = self
+            .active_job
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(job);
+        if let Some(previous) = previous {
+            previous.async_cancel.cancel();
+            previous.native_cancel.cancel();
+        }
+    }
+
     fn cancel_active_job(&self) -> bool {
         let guard = self
             .active_job
@@ -642,6 +654,14 @@ pub async fn export_transcript(
         .map_err(CommandError::from)
 }
 
+fn check_transcription_cancellation(token: &CancellationToken) -> CmdResult<()> {
+    if token.is_cancelled() {
+        Err(CommandError::from(MeetupError::Cancelled))
+    } else {
+        Ok(())
+    }
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_lines)]
 pub async fn start_transcription(
@@ -651,7 +671,20 @@ pub async fn start_transcription(
     new_project_title: Option<String>,
     channel: Channel<TranscribeEvent>,
 ) -> CmdResult<StartTranscriptionResponse> {
+    let async_cancel = CancellationToken::new();
+    let native_cancel = NativeCancelToken::new();
+    state.begin_active_job(ActiveTranscription {
+        async_cancel: async_cancel.clone(),
+        native_cancel: native_cancel.clone(),
+    });
+    let _ = channel.send(TranscribeEvent::Stage {
+        stage: "preparing_audio".to_string(),
+        device_label: "FFmpeg".to_string(),
+        notice: None,
+    });
+
     let settings = state.storage.load_settings().map_err(CommandError::from)?;
+    check_transcription_cancellation(&async_cancel)?;
 
     // 1. Verify FFmpeg availability.
     let ffmpeg_status = {
@@ -660,6 +693,7 @@ pub async fn start_transcription(
             .await
             .map_err(|e| CommandError::new("runtime", e.to_string()))?
     };
+    check_transcription_cancellation(&async_cancel)?;
     let ffmpeg_bin = ffmpeg_status.ffmpeg_path.ok_or_else(|| {
         CommandError::new(
             "ffmpeg_missing",
@@ -674,6 +708,7 @@ pub async fn start_transcription(
         .map_err(|e| CommandError::new("runtime", e.to_string()))?
         .map_err(CommandError::from)?;
 
+    check_transcription_cancellation(&async_cancel)?;
     let asr_model_path = models::find_model_by_role(
         &scanned,
         ModelRole::Asr,
@@ -699,10 +734,16 @@ pub async fn start_transcription(
 
     // 3. Probe media duration (fast non-blocking ffprobe call).
     let estimated_duration_ms = if let Some(ref probe_bin) = ffmpeg_status.ffprobe_path {
-        media::probe_duration_ms(probe_bin, &media_path).await.ok()
+        tokio::select! {
+            biased;
+            () = async_cancel.cancelled() => return Err(CommandError::from(MeetupError::Cancelled)),
+            duration = media::probe_duration_ms(probe_bin, &media_path) => duration.ok(),
+        }
     } else {
         None
     };
+
+    check_transcription_cancellation(&async_cancel)?;
 
     // 4. Create or reuse SQLite project record immediately so the workspace opens right away.
     let project = if let Some(pid) = existing_project_id {
@@ -726,14 +767,7 @@ pub async fn start_transcription(
         .await?
     };
 
-    // Cancel any previous run and register fresh cancellation tokens.
-    let _ = state.cancel_active_job();
-    let async_cancel = CancellationToken::new();
-    let native_cancel = NativeCancelToken::new();
-    state.set_active_job(Some(ActiveTranscription {
-        async_cancel: async_cancel.clone(),
-        native_cancel: native_cancel.clone(),
-    }));
+    check_transcription_cancellation(&async_cancel)?;
 
     // Load active meetup vocabulary entries from enabled profiles.
     let vocab_entries = {
@@ -791,6 +825,8 @@ pub async fn start_transcription(
             return Err(CommandError::from(err));
         }
     };
+
+    check_transcription_cancellation(&async_cancel)?;
 
     // 6. Hand PCM buffer to the dedicated OS GGML inference worker thread.
     let job = TranscribeJob {
