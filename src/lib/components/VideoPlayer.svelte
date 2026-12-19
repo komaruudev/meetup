@@ -59,6 +59,10 @@
 
   let mediaKey = $derived(JSON.stringify([appStore.activeProject?.summary.id, mediaSrc, mediaRevision]));
 
+  let referenceOrigin = $derived(
+    appStore.referenceOrigin?.projectId === appStore.activeProject?.summary.id ? appStore.referenceOrigin : null,
+  );
+
   let activeLoop = $derived(
     appStore.segmentLoop?.projectId === appStore.activeProject?.summary.id
       ? appStore.segmentLoop
@@ -731,6 +735,16 @@
         {#if canResume && savedPosition !== null}
           <button type="button" onclick={resumePlayback} class="glass-btn-tonal self-start rounded-full px-3 py-1 text-[12px] cursor-pointer">
             продолжить с <span class="font-mono-tabular">{formatTimestamp(savedPosition)}</span>
+          </button>
+        {/if}
+        {#if referenceOrigin}
+          <button
+            type="button"
+            onclick={() => appStore.returnToReferenceOrigin()}
+            disabled={!mediaReady || mediaLoadFailed}
+            class="glass-btn-tonal self-start rounded-full px-3 py-1 text-[12px] cursor-pointer disabled:opacity-40"
+          >
+            вернуться к <span class="font-mono-tabular">{formatTimestamp(referenceOrigin.positionMs)}</span>
           </button>
         {/if}
         {#if activeLoop}

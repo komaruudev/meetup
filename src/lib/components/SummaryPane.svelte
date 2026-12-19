@@ -140,7 +140,7 @@
     {#if tok.kind === "timestamp"}
       <button
         type="button"
-        onclick={() => appStore.requestSeek(tok.ms)}
+        onclick={() => appStore.seekFromReference(tok.ms)}
         title="перейти к моменту в видео"
         class="inline-flex items-center align-baseline font-mono-tabular text-[11.5px] leading-none rounded-full bg-[#A8C7FA]/12 border border-[#A8C7FA]/28 text-[#A8C7FA] hover:bg-[#A8C7FA]/24 hover:border-[#A8C7FA]/45 px-2 py-0.5 mx-0.5 calm-transition cursor-pointer"
       >

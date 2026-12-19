@@ -114,6 +114,8 @@ export class MeetupStore {
   isPlaying = $state(false);
   playbackRate = $state(1);
   seekRequestMs = $state<number | null>(null);
+  private beforePendingSeekMs: number | null = null;
+  referenceOrigin = $state.raw<{ projectId: string; positionMs: number } | null>(null);
   segmentLoop = $state.raw<{
     projectId: string;
     segmentId: string;
@@ -247,7 +249,8 @@ export class MeetupStore {
     this.currentTimeMs = 0;
     this.durationMs = 0;
     this.isPlaying = false;
-    this.seekRequestMs = null;
+    this.clearSeekRequest();
+    this.referenceOrigin = null;
     this.clearSegmentLoop();
     this.searchQuery = "";
     this.lastBundlePath = null;
@@ -273,16 +276,37 @@ export class MeetupStore {
     this.segmentLoop = null;
   }
 
+  seekFromReference(ms: number): void {
+    const id = this.activeProject?.summary.id;
+    if (!id || !Number.isFinite(ms) || !Number.isFinite(this.currentTimeMs)) return;
+    const target = Math.max(0, ms);
+    if (target === this.currentTimeMs) return;
+
+    // During rapid clicks, keep the position from before the first unapplied seek.
+    this.referenceOrigin = { projectId: id, positionMs: this.beforePendingSeekMs ?? this.currentTimeMs };
+    this.requestSeek(target);
+  }
+
+  returnToReferenceOrigin(): void {
+    const origin = this.referenceOrigin;
+    this.referenceOrigin = null;
+    if (origin && this.activeProject?.summary.id === origin.projectId) {
+      this.requestSeek(origin.positionMs);
+    }
+  }
+
   requestSeek(ms: number): void {
     const clamped = Math.max(0, ms);
     const loop = this.segmentLoop;
     if (loop && (clamped < loop.startMs || clamped >= loop.endMs)) this.clearSegmentLoop();
+    if (this.seekRequestMs === null) this.beforePendingSeekMs = this.currentTimeMs;
     this.currentTimeMs = clamped;
     this.seekRequestMs = clamped;
   }
 
   clearSeekRequest(): void {
     this.seekRequestMs = null;
+    this.beforePendingSeekMs = null;
   }
 
   async openProject(projectId: string, jumpToMs?: number): Promise<void> {
@@ -307,6 +331,7 @@ export class MeetupStore {
         detail.summary.hasAiSummary = true;
       }
       this.clearSegmentLoop();
+      this.referenceOrigin = null;
       this.activeProject = detail;
       this.rightPaneView = "transcript";
       this.durationMs = detail.summary.durationMs;
@@ -318,6 +343,7 @@ export class MeetupStore {
         this.extraPassesEnabled = true;
         this.summaryIncludeExtraPasses = true;
       }
+      this.beforePendingSeekMs = null;
       this.seekRequestMs = jumpToMs ?? null;
     } catch (err) {
       if (this.pendingProjectOpen === request) {
@@ -361,7 +387,8 @@ export class MeetupStore {
       const active = this.activeProject;
       if (active?.summary.id !== projectId || active.summary.mediaPath !== expectedPath) return false;
       this.clearSegmentLoop();
-      this.seekRequestMs = null;
+      this.referenceOrigin = null;
+      this.clearSeekRequest();
       this.currentTimeMs = 0;
       this.isPlaying = false;
       active.summary.mediaPath = nextPath;
@@ -516,7 +543,8 @@ export class MeetupStore {
         this.rightPaneView = "transcript";
         this.lastBundlePath = null;
         this.clearSegmentLoop();
-        this.seekRequestMs = null;
+        this.referenceOrigin = null;
+        this.clearSeekRequest();
         this.activeProject = {
           summary: project,
           speakers: [],

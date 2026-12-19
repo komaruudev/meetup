@@ -802,7 +802,7 @@
                 <div class="flex shrink-0 items-center gap-1">
                   <button
                     type="button"
-                    onclick={() => appStore.requestSeek(seg.startMs)}
+                    onclick={() => appStore.seekFromReference(seg.startMs)}
                     title="перейти к моменту в видео"
                     class="font-mono-tabular text-[11.5px] text-[#9AA0A6] hover:text-[#A8C7FA] px-2 py-0.5 rounded-full hover:bg-white/[0.06] calm-transition cursor-pointer"
                   >
