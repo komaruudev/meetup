@@ -638,7 +638,10 @@
 
     {#if appStore.activeProject}
       {#key appStore.activeProject.summary.id}
-        <BookmarksBar projectId={appStore.activeProject.summary.id} />
+        <BookmarksBar
+          projectId={appStore.activeProject.summary.id}
+          utteranceStartMs={activeIndex < 0 ? null : filteredSegments[activeIndex]?.startMs ?? null}
+        />
       {/key}
     {/if}
 

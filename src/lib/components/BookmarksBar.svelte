@@ -10,7 +10,7 @@
   import { formatBookmarkList, formatBookmarkTime } from "../format";
   import { appStore } from "../state.svelte";
 
-  let { projectId }: { projectId: string } = $props();
+  let { projectId, utteranceStartMs = null }: { projectId: string; utteranceStartMs?: number | null } = $props();
   let bookmarks = $state.raw<ProjectBookmark[]>([]);
   let editingPosition = $state<number | null>(null);
   let labelDraft = $state("");
@@ -20,6 +20,9 @@
   let saving = $state(false);
   let error = $state("");
   let mounted = false;
+  let utteranceBookmarked = $derived(
+    utteranceStartMs !== null && bookmarks.some((bookmark) => bookmark.positionMs === utteranceStartMs),
+  );
 
   let neighbors = $derived.by(() => {
     const current = appStore.currentTimeMs;
@@ -112,6 +115,12 @@
     void setBookmark(positionMs, true);
   }
 
+  function addUtteranceBookmark() {
+    const position = utteranceStartMs;
+    if (position === null || !Number.isSafeInteger(position) || position < 0 || utteranceBookmarked) return;
+    void setBookmark(position, true);
+  }
+
   function seekToBookmark(positionMs: number | null) {
     if (positionMs !== null && !loading && isCurrent(projectId)) {
       appStore.requestSeek(positionMs);
@@ -163,6 +172,15 @@
           disabled={loading}
           class="glass-btn-tonal rounded-full px-3 py-1 text-[12px] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
         >копировать список</button>
+      {/if}
+      {#if utteranceStartMs !== null}
+        <button
+          type="button"
+          onclick={addUtteranceBookmark}
+          disabled={loading || saving || utteranceBookmarked}
+          title={`закладка на ${formatBookmarkTime(utteranceStartMs)} без перемотки записи`}
+          class="glass-btn-tonal rounded-full px-3 py-1 text-[12px] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+        >{utteranceBookmarked ? "начало уже в закладках" : "закладка на начало реплики"}</button>
       {/if}
       <button
         type="button"
