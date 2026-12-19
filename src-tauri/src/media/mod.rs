@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -245,6 +246,33 @@ pub async fn probe_duration_ms(ffprobe_path: &str, media_path: impl AsRef<Path>)
     Ok(ms)
 }
 
+async fn with_ffmpeg_cancellation<T>(
+    cancel: &CancellationToken,
+    operation: impl Future<Output = AppResult<T>>,
+) -> AppResult<T> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(MeetupError::Cancelled),
+        result = operation => result,
+    }
+}
+
+async fn drain_ffmpeg_stderr<R: tokio::io::AsyncRead + Unpin>(mut stderr: Option<R>) -> String {
+    const MAX_DIAGNOSTIC_BYTES: usize = 16 * 1024;
+    let mut captured = Vec::with_capacity(MAX_DIAGNOSTIC_BYTES);
+    let mut bytes = [0_u8; 1024];
+    if let Some(ref mut pipe) = stderr {
+        while let Ok(count) = pipe.read(&mut bytes).await {
+            if count == 0 {
+                break;
+            }
+            let remaining = MAX_DIAGNOSTIC_BYTES - captured.len();
+            captured.extend_from_slice(&bytes[..count.min(remaining)]);
+        }
+    }
+    String::from_utf8_lossy(&captured).trim().to_string()
+}
+
 /// Extract audio directly from any video/audio container into a pre-allocated 16 kHz mono `Vec<f32>`
 /// by streaming raw `f32le` PCM from `ffmpeg` stdout with zero temporary WAV files on disk.
 ///
@@ -261,7 +289,13 @@ where
     F: FnMut(u64, Option<u64>),
 {
     let media_ref = media_path.as_ref();
-    if !media_ref.is_file() {
+    let exists = with_ffmpeg_cancellation(cancel, async {
+        Ok(tokio::fs::metadata(media_ref)
+            .await
+            .is_ok_and(|metadata| metadata.is_file()))
+    })
+    .await?;
+    if !exists {
         return Err(MeetupError::Media(format!(
             "файл не найден: {}",
             media_ref.display()
@@ -280,7 +314,8 @@ where
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     configure_hidden_command(&mut cmd);
 
     let mut child = cmd
@@ -291,16 +326,7 @@ where
         .stdout
         .take()
         .ok_or_else(|| MeetupError::Media("не удалось открыть поток stdout у ffmpeg".into()))?;
-    let mut stderr = child.stderr.take();
-
-    // Drain stderr asynchronously so ffmpeg never blocks on a full stderr pipe.
-    let stderr_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(ref mut err_pipe) = stderr {
-            let _ = err_pipe.read_to_end(&mut buf).await;
-        }
-        String::from_utf8_lossy(&buf).trim().to_string()
-    });
+    let stderr = child.stderr.take();
 
     let initial_cap = estimated_duration_ms.map_or(16_000 * 60, |ms| {
         let est = usize::try_from(ms.saturating_mul(16)).unwrap_or(MAX_PREALLOC_SAMPLES);
@@ -311,32 +337,35 @@ where
     let mut chunk = vec![0_u8; 64 * 1024];
     let mut last_emit = Instant::now();
 
-    loop {
-        if cancel.is_cancelled() {
+    // Poll both pipes together. Dropping either future on cancellation also drops its pipe.
+    let extract = async {
+        let read_audio = async {
+            loop {
+                let read_len = stdout.read(&mut chunk).await?;
+                if read_len == 0 {
+                    break;
+                }
+                decoder.push_bytes(&chunk[..read_len], &mut samples);
+                if last_emit.elapsed() >= Duration::from_millis(100) {
+                    let extracted_ms =
+                        (samples.len() as u64) / u64::from(TARGET_SAMPLE_RATE / 1000);
+                    on_progress(extracted_ms, estimated_duration_ms);
+                    last_emit = Instant::now();
+                }
+            }
+            Ok(child.wait().await?)
+        };
+        tokio::try_join!(read_audio, async { Ok(drain_ffmpeg_stderr(stderr).await) })
+    };
+
+    let (status, stderr_msg) = match with_ffmpeg_cancellation(cancel, extract).await {
+        Ok(output) => output,
+        Err(error) => {
+            drop(stdout);
             let _ = child.kill().await;
-            return Err(MeetupError::Cancelled);
+            return Err(error);
         }
-
-        let read_len = stdout.read(&mut chunk).await?;
-        if read_len == 0 {
-            break;
-        }
-
-        decoder.push_bytes(&chunk[..read_len], &mut samples);
-
-        if last_emit.elapsed() >= Duration::from_millis(100) {
-            let extracted_ms = (samples.len() as u64) / u64::from(TARGET_SAMPLE_RATE / 1000);
-            on_progress(extracted_ms, estimated_duration_ms);
-            last_emit = Instant::now();
-        }
-    }
-
-    let status = child.wait().await?;
-    let stderr_msg = stderr_task.await.unwrap_or_default();
-
-    if cancel.is_cancelled() {
-        return Err(MeetupError::Cancelled);
-    }
+    };
 
     if !status.success() {
         let detail = if stderr_msg.is_empty() {
@@ -435,6 +464,36 @@ mod tests {
 #[cfg(test)]
 mod relink_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stderr_drain_keeps_only_a_bounded_prefix() {
+        let data = vec![b'x'; 40 * 1024];
+        let mut input = data.as_slice();
+        let captured = drain_ffmpeg_stderr(Some(&mut input)).await;
+        assert_eq!(captured.len(), 16 * 1024);
+        assert_eq!(input, b"");
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_an_in_flight_silent_pipe() {
+        let (mut reader, _writer) = tokio::io::duplex(16);
+        let token = CancellationToken::new();
+        let mut buffer = [0_u8; 4];
+        let pending =
+            with_ffmpeg_cancellation(&token, async { Ok(reader.read(&mut buffer).await?) });
+        tokio::pin!(pending);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut pending)
+                .await
+                .is_err()
+        );
+        token.cancel();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), &mut pending).await,
+            Ok(Err(MeetupError::Cancelled))
+        ));
+    }
 
     #[test]
     fn relink_requires_an_existing_absolute_supported_regular_file() -> AppResult<()> {
