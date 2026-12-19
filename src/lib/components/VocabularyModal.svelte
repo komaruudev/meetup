@@ -10,7 +10,10 @@
   import { appStore } from "../state.svelte";
   import type { VocabProfile } from "../types";
 
+  type ProfileDraft = { name: string; text: string; enabled: boolean };
+
   let selectedId = $state<string | null>(null);
+  let profileDrafts = $state.raw<Map<string, ProfileDraft>>(new Map());
   let nameDraft = $state("");
   let textDraft = $state("");
   let enabledDraft = $state(true);
@@ -25,6 +28,7 @@
 
   let draftEntries = $derived(parseVocabText(textDraft));
   let parsedCount = $derived(draftEntries.length);
+  let hasCurrentDraft = $derived(selectedProfile !== null && !sameDraft(currentDraft(), savedDraft(selectedProfile)));
   let draftConflicts = $derived(findVocabularyConflicts(draftEntries));
 
   $effect(() => {
@@ -53,15 +57,55 @@
     );
   }
 
-  function selectProfile(profile: VocabProfile) {
+  function currentDraft(): ProfileDraft {
+    return { name: nameDraft, text: textDraft, enabled: enabledDraft };
+  }
+
+  function savedDraft(profile: VocabProfile): ProfileDraft {
+    return { name: profile.name, text: formatVocabText(profile.entries), enabled: profile.enabled };
+  }
+
+  function sameDraft(a: ProfileDraft, b: ProfileDraft): boolean {
+    return a.name === b.name && a.text === b.text && a.enabled === b.enabled;
+  }
+
+  function updateDraftCache(id: string, value: ProfileDraft | null) {
+    const next = new Map(profileDrafts);
+    if (value) next.set(id, value);
+    else next.delete(id);
+    profileDrafts = next;
+  }
+
+  function rememberDraft() {
+    if (!selectedProfile) return;
+    const draft = currentDraft();
+    updateDraftCache(selectedProfile.id, sameDraft(draft, savedDraft(selectedProfile)) ? null : draft);
+  }
+
+  function loadDraft(id: string, draft: ProfileDraft) {
     editorVersion += 1;
-    selectedId = profile.id;
-    nameDraft = profile.name;
-    textDraft = formatVocabText(profile.entries);
-    enabledDraft = profile.enabled;
+    selectedId = id;
+    nameDraft = draft.name;
+    textDraft = draft.text;
+    enabledDraft = draft.enabled;
+  }
+
+  function selectProfile(profile: VocabProfile) {
+    if (selectedId === profile.id) return;
+    rememberDraft();
+    loadDraft(profile.id, profileDrafts.get(profile.id) ?? savedDraft(profile));
+  }
+
+  function resetCurrentDraft() {
+    if (!selectedProfile || mutatingProfile) return;
+    const profile = selectedProfile;
+    updateDraftCache(profile.id, null);
+    loadDraft(profile.id, savedDraft(profile));
   }
 
   function startNewProfile() {
+    if (selectedId === "") return;
+    rememberDraft();
     editorVersion += 1;
     selectedId = "";
     nameDraft = "новый словарь";
@@ -76,15 +120,15 @@
 
   async function toggleProfileEnabled(profile: VocabProfile) {
     if (mutatingProfile) return;
-    const origin = editorVersion;
-    const view = presentationVersion;
-    const enabled = enabledDraft;
     mutatingProfile = true;
     try {
       const updated: VocabProfile = { ...profile, enabled: !profile.enabled };
       const saved = await appStore.saveVocabProfile(updated);
-      if (saved && selectedId === saved.id && editorVersion === origin &&
-          presentationVersion === view && enabledDraft === enabled) {
+      const cached = profileDrafts.get(profile.id);
+      if (saved && cached?.enabled === profile.enabled) {
+        updateDraftCache(profile.id, { ...cached, enabled: saved.enabled });
+      }
+      if (saved && selectedId === saved.id && enabledDraft === profile.enabled) {
         enabledDraft = saved.enabled;
       }
     } finally {
@@ -96,7 +140,7 @@
     if (mutatingProfile || selectedId === null) return;
     const origin = editorVersion;
     const view = presentationVersion;
-    const original = { id: selectedId, name: nameDraft, text: textDraft, enabled: enabledDraft };
+    const original = { id: selectedId, ...currentDraft() };
     mutatingProfile = true;
     try {
       const saved = await appStore.saveVocabProfile({
@@ -107,11 +151,13 @@
         updatedAt: Math.floor(Date.now() / 1000),
       });
       if (!saved) return;
+      const cached = profileDrafts.get(original.id);
+      if (cached && sameDraft(cached, original)) updateDraftCache(original.id, null);
       if (editorVersion === origin && selectedId === original.id) {
         if (original.id === "") selectedId = saved.id;
         if (presentationVersion === view && nameDraft === original.name &&
             textDraft === original.text && enabledDraft === original.enabled) {
-          selectProfile(saved);
+          loadDraft(saved.id, savedDraft(saved));
         }
       }
       appStore.showToast("словарь сохранён", "success");
@@ -128,7 +174,9 @@
     const original = { name: nameDraft, text: textDraft, enabled: enabledDraft };
     mutatingProfile = true;
     try {
-      if (!(await appStore.removeVocabProfile(id)) || selectedId !== id) return;
+      if (!(await appStore.removeVocabProfile(id))) return;
+      updateDraftCache(id, null);
+      if (selectedId !== id) return;
       if (editorVersion !== origin || presentationVersion !== view || nameDraft !== original.name ||
           textDraft !== original.text || enabledDraft !== original.enabled) {
         selectedId = "";
@@ -280,6 +328,9 @@
                 <p class="text-[13px] text-[#E8EAED] truncate">{prof.name}</p>
                 <p class="font-mono-tabular text-[11px] text-[#9AA0A6]">
                   {pluralizeTerms(prof.entries.length)}
+                  {#if isSelected ? hasCurrentDraft : profileDrafts.has(prof.id)}
+                    <span class="ml-1 text-[#FDD663]">черновик</span>
+                  {/if}
                 </p>
               </button>
 
@@ -342,6 +393,13 @@
             — например:
             <span class="font-mono-tabular text-[#A8C7FA]">Kubernetes | кубернетес, кубер, к8с</span>
           </p>
+
+          {#if hasCurrentDraft}
+            <div class="shrink-0 flex items-center justify-between gap-2 text-[11px] text-[#9AA0A6]">
+              <span>черновик сохраняется между профилями до закрытия приложения</span>
+              <button type="button" onclick={resetCurrentDraft} disabled={mutatingProfile} class="shrink-0 text-[#A8C7FA] disabled:opacity-40">сбросить правки</button>
+            </div>
+          {/if}
 
           {#if draftConflicts.length > 0}
             <details class="shrink-0 rounded-xl border border-[#FDD663]/25 px-3 py-1.5 text-[12px] text-[#FDD663]">
