@@ -176,6 +176,33 @@ function vocabKey(term: string): string {
   return term.normalize().toLocaleLowerCase("ru-RU");
 }
 
+export function findVocabularyConflicts(entries: readonly VocabEntry[]): { term: string; canonicals: string[] }[] {
+  const tokens = new Map<string, { term: string; owners: Map<string, string>; usedAsAlias: boolean }>();
+  function record(term: string, canonical: string, alias: boolean) {
+    const cleaned = term.trim();
+    if (!cleaned) return;
+    const key = vocabKey(cleaned);
+    const owner = vocabKey(canonical);
+    const item = tokens.get(key) ?? { term: cleaned, owners: new Map<string, string>(), usedAsAlias: false };
+    if (!item.owners.has(owner)) item.owners.set(owner, canonical);
+    item.usedAsAlias ||= alias;
+    tokens.set(key, item);
+  }
+  for (const entry of entries) {
+    const canonical = entry.canonical.trim();
+    if (!canonical) continue;
+    record(canonical, canonical, false);
+    for (const alias of entry.aliases) record(alias, canonical, true);
+  }
+  const conflicts: { term: string; canonicals: string[] }[] = [];
+  for (const item of tokens.values()) {
+    if (item.usedAsAlias && item.owners.size > 1) {
+      conflicts.push({ term: item.term, canonicals: [...item.owners.values()] });
+    }
+  }
+  return conflicts;
+}
+
 function safeVocabSuggestionTerm(term: string): boolean {
   return Boolean(term) && !term.startsWith("#") && !term.startsWith("//") &&
     !/[|,;\u0000-\u001f\u007f\u2028\u2029]/.test(term);

@@ -12,7 +12,7 @@ const vite = await createServer({
 });
 after(() => vite.close());
 
-const { addVocabularySuggestion, formatBookmarkList, formatTimestamp, formatTranscriptQuote, formatTranscriptQuotes, makeVocabularySuggestion, parseTimestampToMs } = await vite.ssrLoadModule("/src/lib/format.ts");
+const { addVocabularySuggestion, findVocabularyConflicts, formatBookmarkList, formatTimestamp, formatTranscriptQuote, formatTranscriptQuotes, makeVocabularySuggestion, parseTimestampToMs } = await vite.ssrLoadModule("/src/lib/format.ts");
 const { findSummaryMatches, getMarkdownHeadings, parseInlineTokens, parseMarkdownBlocks } = await vite.ssrLoadModule("/src/lib/markdown.ts");
 
 test("accepts player timestamps and standalone timestamps copied from a quote", () => {
@@ -73,6 +73,22 @@ test("adds a vocabulary suggestion without overwriting existing draft text", () 
   assert.equal(makeVocabularySuggestion("hi|bye", "hi"), null);
   assert.deepEqual(makeVocabularySuggestion("Rust", "RUST"), { canonical: "Rust", aliases: [] });
   assert.deepEqual(makeVocabularySuggestion("Rust", "x,y"), { canonical: "Rust", aliases: [] });
+});
+
+test("warns only when an exact normalized vocabulary variant has several owners", () => {
+  assert.deepEqual(findVocabularyConflicts([
+    { canonical: "Первый", aliases: ["réseau", "Rust", "общий"] },
+    { canonical: "ПЕРВЫЙ", aliases: ["общий", "RÉSEAU"] },
+    { canonical: "Второй", aliases: ["re\u0301seau", "другой"] },
+    { canonical: "Rust", aliases: ["раст"] },
+  ]), [
+    { term: "réseau", canonicals: ["Первый", "Второй"] },
+    { term: "Rust", canonicals: ["Первый", "Rust"] },
+  ]);
+  assert.deepEqual(findVocabularyConflicts([
+    { canonical: "Rust", aliases: ["раст", "Раст"] },
+    { canonical: "ClickHouse", aliases: ["кликхаус"] },
+  ]), []);
 });
 
 test("turns valid summary timestamps into seek tokens", () => {

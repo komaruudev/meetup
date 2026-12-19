@@ -6,7 +6,7 @@
     pickVocabExportFile,
     pickVocabImportFile,
   } from "../api";
-  import { addVocabularySuggestion, formatVocabText, parseVocabText, pluralizeTerms } from "../format";
+  import { addVocabularySuggestion, findVocabularyConflicts, formatVocabText, parseVocabText, pluralizeTerms } from "../format";
   import { appStore } from "../state.svelte";
   import type { VocabProfile } from "../types";
 
@@ -23,7 +23,9 @@
     appStore.vocabProfiles.find((p) => p.id === selectedId) ?? null,
   );
 
-  let parsedCount = $derived(parseVocabText(textDraft).length);
+  let draftEntries = $derived(parseVocabText(textDraft));
+  let parsedCount = $derived(draftEntries.length);
+  let draftConflicts = $derived(findVocabularyConflicts(draftEntries));
 
   $effect(() => {
     if (appStore.vocabOpen && selectedId === null && appStore.vocabProfiles.length > 0) {
@@ -340,6 +342,18 @@
             — например:
             <span class="font-mono-tabular text-[#A8C7FA]">Kubernetes | кубернетес, кубер, к8с</span>
           </p>
+
+          {#if draftConflicts.length > 0}
+            <details class="shrink-0 rounded-xl border border-[#FDD663]/25 px-3 py-1.5 text-[12px] text-[#FDD663]">
+              <summary class="cursor-pointer">неоднозначных вариантов: {draftConflicts.length}</summary>
+              <p class="mt-1 text-[11px] text-[#9AA0A6]">одинаковое написание связано с разными терминами, сохранение доступно</p>
+              <ul class="mt-1 max-h-20 overflow-y-auto text-[#E8EAED]">
+                {#each draftConflicts as conflict (conflict.term)}
+                  <li class="break-words">{conflict.term}: {conflict.canonicals.join(", ")}</li>
+                {/each}
+              </ul>
+            </details>
+          {/if}
 
           <textarea
             bind:value={textDraft}
