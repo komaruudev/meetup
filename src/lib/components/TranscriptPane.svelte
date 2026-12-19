@@ -1,6 +1,7 @@
 <script lang="ts">
   import { formatTimestamp, pluralizePasses, speakerTheme } from "../format";
   import { appStore } from "../state.svelte";
+  import type { DialogueSegment } from "../types";
   import BookmarksBar from "./BookmarksBar.svelte";
   import ExportMenu from "./ExportMenu.svelte";
   import SummaryPane from "./SummaryPane.svelte";
@@ -117,6 +118,16 @@
 
   function speakerLabel(speakerId: number): string {
     return appStore.speakerNameMap.get(speakerId) ?? `спикер ${speakerId}`;
+  }
+
+  async function copySegment(segment: DialogueSegment) {
+    const quote = `[${formatTimestamp(segment.startMs)}] ${speakerLabel(segment.speakerId)}: ${segment.text}`;
+    try {
+      await navigator.clipboard.writeText(quote);
+      appStore.showToast("реплика скопирована", "success");
+    } catch {
+      appStore.showToast("не удалось скопировать реплику", "error");
+    }
   }
 
   function matchesSearch(wordText: string): boolean {
@@ -434,7 +445,7 @@
                   : "bg-white/[0.025] border-white/[0.06] hover:bg-white/[0.04]"
               }`}
             >
-              <!-- Speaker pill + clickable timestamp -->
+              <!-- Speaker pill, clickable timestamp and quote action -->
               <div class="flex items-center justify-between gap-2 mb-2">
                 <button
                   type="button"
@@ -447,14 +458,28 @@
                   <span>{speakerLabel(seg.speakerId)}</span>
                 </button>
 
-                <button
-                  type="button"
-                  onclick={() => appStore.requestSeek(seg.startMs)}
-                  title="перейти к моменту в видео"
-                  class="font-mono-tabular text-[11.5px] text-[#9AA0A6] hover:text-[#A8C7FA] px-2 py-0.5 rounded-full hover:bg-white/[0.06] calm-transition cursor-pointer"
-                >
-                  {formatTimestamp(seg.startMs)}
-                </button>
+                <div class="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    onclick={() => appStore.requestSeek(seg.startMs)}
+                    title="перейти к моменту в видео"
+                    class="font-mono-tabular text-[11.5px] text-[#9AA0A6] hover:text-[#A8C7FA] px-2 py-0.5 rounded-full hover:bg-white/[0.06] calm-transition cursor-pointer"
+                  >
+                    {formatTimestamp(seg.startMs)}
+                  </button>
+                  <button
+                    type="button"
+                    onclick={() => copySegment(seg)}
+                    title="копировать реплику с таймкодом"
+                    aria-label="копировать реплику с таймкодом"
+                    class="flex h-7 w-7 items-center justify-center rounded-full text-[#9AA0A6] hover:text-[#A8C7FA] hover:bg-white/[0.06] calm-transition cursor-pointer"
+                  >
+                    <svg class="h-3.5 w-3.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true">
+                      <rect x="5.25" y="5.25" width="8.5" height="8.5" rx="1.5" />
+                      <path d="M10.75 5.25V3.75a1.5 1.5 0 0 0-1.5-1.5h-5.5a1.5 1.5 0 0 0-1.5 1.5v5.5a1.5 1.5 0 0 0 1.5 1.5h1.5" />
+                    </svg>
+                  </button>
+                </div>
               </div>
 
               <!-- Natural-cased transcript text with clickable word-level timestamps -->
