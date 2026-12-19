@@ -10,6 +10,7 @@
 
   let query = $state("");
   let searchScope = $state<"transcripts" | "titles">("transcripts");
+  let summaryFilter = $state<"all" | "ready" | "missing">("all");
   let normalizedQuery = $derived(query.trim());
   let searchingTranscripts = $derived(searchScope === "transcripts");
   let pinnedIds = $state.raw<Set<string>>(new Set());
@@ -18,9 +19,11 @@
   let savingPin = $state(false);
   let visibleProjects = $derived.by(() => {
     const needle = searchingTranscripts ? "" : normalizedQuery.normalize().toLocaleLowerCase("ru-RU");
-    const projects = needle
-      ? appStore.projects.filter((project) =>
-        project.title.normalize().toLocaleLowerCase("ru-RU").includes(needle))
+    const projects = needle || summaryFilter !== "all"
+      ? appStore.projects.filter((project) => {
+        if (summaryFilter !== "all" && project.hasAiSummary !== (summaryFilter === "ready")) return false;
+        return !needle || project.title.normalize().toLocaleLowerCase("ru-RU").includes(needle);
+      })
       : appStore.projects;
     if (pinnedIds.size === 0) return projects;
     return [
@@ -209,6 +212,21 @@
       </div>
     </div>
 
+    {#if appStore.projects.length > 0 && !(searchingTranscripts && normalizedQuery)}
+      <div class="flex items-center justify-between gap-2 border-b border-white/[0.06] px-4 py-2">
+        <label for="project-summary-filter" class="text-[11px] text-[#9AA0A6]">саммари</label>
+        <select
+          id="project-summary-filter"
+          bind:value={summaryFilter}
+          class="glass-input rounded-full px-2.5 py-1 text-[12px] cursor-pointer"
+        >
+          <option value="all">все проекты</option>
+          <option value="ready">с саммари</option>
+          <option value="missing">без саммари</option>
+        </select>
+      </div>
+    {/if}
+
     <div class="flex-1 overflow-y-auto px-3 py-3 flex flex-col gap-1.5">
       {#if pinError && !(searchingTranscripts && normalizedQuery)}
         <p role="status" class="px-2 text-[11px] text-[#F28B82]">не удалось загрузить закрепления, откройте список снова</p>
@@ -260,7 +278,12 @@
         </div>
       {:else if visibleProjects.length === 0}
         <div role="status" class="py-12 text-center text-[13px] text-[#9AA0A6]">
-          проекты не найдены
+          {summaryFilter === "all" ? "проекты не найдены" : "нет проектов по этим условиям"}
+          {#if summaryFilter !== "all"}
+            <button type="button" onclick={() => (summaryFilter = "all")} class="mx-auto mt-2 block text-[12px] text-[#A8C7FA] cursor-pointer">
+              сбросить фильтр саммари
+            </button>
+          {/if}
         </div>
       {:else}
         {#each visibleProjects as proj (proj.id)}
