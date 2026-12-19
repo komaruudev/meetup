@@ -5,6 +5,8 @@
   import { appStore } from "../state.svelte";
 
   let videoEl = $state<HTMLVideoElement | null>(null);
+  let metadataVideo = $state.raw<HTMLVideoElement | null>(null);
+  let mediaReady = $derived(videoEl !== null && metadataVideo === videoEl && isCurrentVideo(videoEl));
   let volume = $state(1);
   let muted = $state(false);
   let isAudioOnlyExt = $state(false);
@@ -16,7 +18,7 @@
   let jumpInput = $state<HTMLInputElement | null>(null);
   let jumpButton = $state<HTMLButtonElement | null>(null);
   let canJump = $derived(
-    videoEl !== null && !mediaLoadFailed &&
+    mediaReady && !mediaLoadFailed &&
     Number.isFinite(appStore.durationMs) && appStore.durationMs > 0,
   );
 
@@ -36,6 +38,12 @@
   let mediaSrc = $derived(
     appStore.activeProject ? mediaAssetUrl(appStore.activeProject.summary.mediaPath) : "",
   );
+
+  let mediaKey = $derived(JSON.stringify([appStore.activeProject?.summary.id, mediaSrc]));
+
+  function isCurrentVideo(element: HTMLVideoElement): boolean {
+    return videoEl === element && element.dataset.mediaKey === mediaKey;
+  }
 
   let fileExtBadge = $derived.by(() => {
     const ext = mediaExtension(appStore.activeProject?.summary.mediaPath ?? "");
@@ -72,6 +80,7 @@
     isAudioOnlyExt = /\.(mp3|wav|m4a|flac|ogg|opus)$/.test(path);
     hasVisualTrack = !isAudioOnlyExt;
     mediaLoadFailed = false;
+    appStore.isPlaying = false;
     renamingSpeakerId = null;
   });
 
@@ -120,32 +129,36 @@
   // React to seek requests from transcript or AI summary clickable timestamps
   $effect(() => {
     const targetMs = appStore.seekRequestMs;
-    if (targetMs !== null && videoEl) {
+    if (targetMs !== null && videoEl && mediaReady) {
       videoEl.currentTime = targetMs / 1000;
       appStore.clearSeekRequest();
     }
   });
 
-  // Keep playbackRate synced
+  // Reapply playback preferences to a newly mounted media element.
   $effect(() => {
     if (videoEl) {
       videoEl.playbackRate = appStore.playbackRate;
+      videoEl.volume = volume;
+      videoEl.muted = muted;
     }
   });
 
   function togglePlay() {
-    if (!videoEl || mediaLoadFailed) return;
-    if (videoEl.paused) {
-      void videoEl.play().catch(() => {
-        mediaLoadFailed = true;
+    const element = videoEl;
+    if (!element || !isCurrentVideo(element) || mediaLoadFailed) return;
+    if (element.paused) {
+      void element.play().catch((error: unknown) => {
+        if (error instanceof DOMException && error.name === "AbortError") return;
+        handleMediaError(element);
       });
     } else {
-      videoEl.pause();
+      element.pause();
     }
   }
 
   function skipSeconds(deltaSec: number) {
-    if (!videoEl) return;
+    if (!videoEl || !mediaReady) return;
     const maxSec = Number.isFinite(videoEl.duration) && videoEl.duration > 0
       ? videoEl.duration
       : effectiveDurationMs / 1000;
@@ -172,47 +185,44 @@
     hoverRatio = Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width));
   }
 
-  function handleTimeUpdate() {
-    if (!videoEl) return;
-    appStore.currentTimeMs = Math.round(videoEl.currentTime * 1000);
+  function handleTimeUpdate(element: HTMLVideoElement) {
+    if (!isCurrentVideo(element) || !mediaReady || appStore.seekRequestMs !== null) return;
+    appStore.currentTimeMs = Math.round(element.currentTime * 1000);
   }
 
-  function handleLoadedMetadata() {
-    if (!videoEl) return;
-    if (Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
-      appStore.durationMs = Math.round(videoEl.duration * 1000);
+  function handleLoadedMetadata(element: HTMLVideoElement) {
+    if (!isCurrentVideo(element)) return;
+    metadataVideo = element;
+    if (Number.isFinite(element.duration) && element.duration > 0) {
+      appStore.durationMs = Math.round(element.duration * 1000);
     }
-    if (!isAudioOnlyExt && videoEl.videoWidth === 0) {
+    if (!isAudioOnlyExt && element.videoWidth === 0) {
       hasVisualTrack = false;
-    } else if (videoEl.videoWidth > 0) {
+    } else if (element.videoWidth > 0) {
       hasVisualTrack = true;
     }
   }
 
-  function handleMediaError() {
+  function handleMediaError(element: HTMLVideoElement) {
+    if (!isCurrentVideo(element)) return;
+    metadataVideo = null;
     mediaLoadFailed = true;
     appStore.isPlaying = false;
+  }
+
+  function handlePlaybackState(element: HTMLVideoElement, playing: boolean) {
+    if (isCurrentVideo(element)) appStore.isPlaying = playing;
   }
 
   function handleVolumeInput(ev: Event) {
     const val = Number((ev.currentTarget as HTMLInputElement).value);
     volume = val;
     muted = val === 0;
-    if (videoEl) {
-      videoEl.volume = val;
-      videoEl.muted = muted;
-    }
   }
 
   function toggleMute() {
     muted = !muted;
-    if (videoEl) {
-      videoEl.muted = muted;
-      if (!muted && volume === 0) {
-        volume = 0.8;
-        videoEl.volume = 0.8;
-      }
-    }
+    if (!muted && volume === 0) volume = 0.8;
   }
 
   function startEditTitle() {
@@ -257,22 +267,27 @@
       <div
         class="relative aspect-video w-full overflow-hidden rounded-[18px] bg-[#06090F] border border-white/[0.07]"
       >
-        <!-- svelte-ignore a11y_media_has_caption -->
-        <video
-          bind:this={videoEl}
-          src={mediaSrc}
-          preload="metadata"
-          playsinline
-          onclick={togglePlay}
-          ontimeupdate={handleTimeUpdate}
-          onloadedmetadata={handleLoadedMetadata}
-          onerror={handleMediaError}
-          onplay={() => (appStore.isPlaying = true)}
-          onpause={() => (appStore.isPlaying = false)}
-          onended={() => (appStore.isPlaying = false)}
-          class="h-full w-full object-contain cursor-pointer"
-          class:opacity-0={showGlassPlaceholder}
-        ></video>
+        {#key mediaKey}
+          <!-- svelte-ignore a11y_media_has_caption -->
+          <video
+            bind:this={videoEl}
+            src={mediaSrc}
+            data-media-key={mediaKey}
+            preload="metadata"
+            playsinline
+            onclick={togglePlay}
+            ontimeupdate={(event) => handleTimeUpdate(event.currentTarget)}
+            onloadedmetadata={(event) => handleLoadedMetadata(event.currentTarget)}
+            onerror={(event) => {
+              if (event.currentTarget instanceof HTMLVideoElement) handleMediaError(event.currentTarget);
+            }}
+            onplay={(event) => handlePlaybackState(event.currentTarget, true)}
+            onpause={(event) => handlePlaybackState(event.currentTarget, false)}
+            onended={(event) => handlePlaybackState(event.currentTarget, false)}
+            class="h-full w-full object-contain cursor-pointer"
+            class:opacity-0={showGlassPlaceholder}
+          ></video>
+        {/key}
 
         <!-- Calm frosted audio-waveform placeholder for audio-only or unrendered video codecs -->
         {#if showGlassPlaceholder}
