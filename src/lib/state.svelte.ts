@@ -575,11 +575,13 @@ export class MeetupStore {
   }
 
   async exportMultipassFile(): Promise<void> {
-    if (!this.activeProject || this.activeProject.segments.length === 0) return;
+    const project = this.activeProject;
+    if (!project || project.segments.length === 0) return;
+    const { id, title } = project.summary;
     try {
-      const dest = await api.pickMultipassExportDestination(this.activeProject.summary.title);
+      const dest = await api.pickMultipassExportDestination(title);
       if (!dest) return;
-      await api.exportMultipassBundle(this.activeProject.summary.id, dest);
+      await api.exportMultipassBundle(id, dest);
       this.showToast("общий файл прогонов сохранён", "success");
     } catch (err) {
       this.showToast(api.extractErrorMessage(err), "error");
@@ -771,14 +773,13 @@ export class MeetupStore {
   }
 
   async exportProjectSummary(format: SummaryExportFormat): Promise<void> {
-    if (!this.activeProject?.aiSummary) return;
+    const project = this.activeProject;
+    if (!project?.aiSummary) return;
+    const { id, title } = project.summary;
     try {
-      const dest = await api.pickSummaryExportDestination(
-        this.activeProject.summary.title,
-        format,
-      );
+      const dest = await api.pickSummaryExportDestination(title, format);
       if (!dest) return;
-      await api.exportSummary(this.activeProject.summary.id, format, dest);
+      await api.exportSummary(id, format, dest);
       this.showToast(`саммари сохранено в .${format}`, "success");
     } catch (err) {
       this.showToast(api.extractErrorMessage(err), "error");
