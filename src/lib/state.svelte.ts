@@ -25,6 +25,14 @@ import type {
   VocabProfile,
 } from "./types";
 
+type TranscriptionRun = {
+  projectId: string | null;
+  owner: ProjectDetail | null;
+  done: boolean;
+  succeeded: boolean;
+  listRefresh: number;
+};
+
 const DEFAULT_AI_SETTINGS: AiSettings = {
   baseUrl: "http://127.0.0.1:11434/v1",
   apiKey: "",
@@ -84,6 +92,8 @@ export class MeetupStore {
   // Active workspace project
   activeProject = $state<ProjectDetail | null>(null);
   private pendingProjectOpen: { projectId: string } | null = null;
+  private workspaceChoice = 0;
+  private transcriptionRun: TranscriptionRun | null = null;
   rightPaneView = $state<RightPaneView>("transcript");
 
   // Video playback state
@@ -216,6 +226,7 @@ export class MeetupStore {
   }
 
   private resetWorkspace(): void {
+    this.workspaceChoice += 1;
     this.activeProject = null;
     this.rightPaneView = "transcript";
     this.currentTimeMs = 0;
@@ -261,11 +272,18 @@ export class MeetupStore {
   }
 
   async openProject(projectId: string, jumpToMs?: number): Promise<void> {
+    this.workspaceChoice += 1;
     const request = { projectId };
     this.pendingProjectOpen = request;
     try {
-      const detail = await api.getProject(projectId);
+      const run = this.transcriptionRun;
+      const savedBeforeRead = run?.succeeded;
+      let detail = await api.getProject(projectId);
       if (this.pendingProjectOpen !== request) return;
+      if (run && this.transcriptionRun === run && run.projectId === projectId && run.succeeded && !savedBeforeRead) {
+        detail = await api.getProject(projectId);
+        if (this.pendingProjectOpen !== request) return;
+      }
       if (!detail) {
         this.showToast("проект не найден", "error");
         return;
@@ -403,6 +421,7 @@ export class MeetupStore {
   }
 
   async startMediaTranscription(mediaPath: string, existingProjectId?: string): Promise<void> {
+    if (this.pipeline.active) return;
     if (!this.ffmpeg.found) {
       this.showToast("укажите путь к ffmpeg в настройках", "error");
       this.openSettings("models");
@@ -413,6 +432,14 @@ export class MeetupStore {
       this.openSettings("models");
       return;
     }
+
+    const run: TranscriptionRun = {
+      projectId: null, owner: null, done: false, succeeded: false, listRefresh: 0,
+    };
+    const pendingEvents: TranscribeEvent[] = [];
+    this.transcriptionRun = run;
+    this.pendingProjectOpen = null;
+    const choice = ++this.workspaceChoice;
 
     this.pipeline = {
       ...IDLE_PIPELINE,
@@ -427,28 +454,42 @@ export class MeetupStore {
       const { project } = await api.startTranscription(
         mediaPath,
         existingProjectId ?? null,
-        (ev) => this.handleTranscribeEvent(ev),
+        (event) => {
+          if (this.transcriptionRun !== run || run.done) return;
+          if (run.projectId === null && "projectId" in event.data) pendingEvents.push(event);
+          else this.handleTranscribeEvent(run, event);
+        },
       );
+      if (this.transcriptionRun !== run) return;
 
+      run.projectId = project.id;
       this.pipeline.projectId = project.id;
-      this.rightPaneView = "transcript";
-      this.lastBundlePath = null;
-      // Open studio immediately so user can watch the video while transcription streams in.
-      this.clearSegmentLoop();
-      this.seekRequestMs = null;
-      this.activeProject = {
-        summary: project,
-        speakers: [],
-        segments: [],
-        passes: [],
-        aiSummary: null,
-      };
-      this.durationMs = project.durationMs;
-      this.currentTimeMs = 0;
-      this.projectsOpen = false;
+      if (this.workspaceChoice === choice) {
+        this.rightPaneView = "transcript";
+        this.lastBundlePath = null;
+        this.clearSegmentLoop();
+        this.seekRequestMs = null;
+        this.activeProject = {
+          summary: project,
+          speakers: [],
+          segments: [],
+          passes: [],
+          aiSummary: null,
+        };
+        run.owner = this.activeProject;
+        this.durationMs = project.durationMs;
+        this.currentTimeMs = 0;
+        this.projectsOpen = false;
+      }
 
-      this.projects = await api.listProjects();
+      for (const event of pendingEvents) this.handleTranscribeEvent(run, event);
+      pendingEvents.length = 0;
+      if (!run.done) this.refreshProjectsAfterTranscription(run);
     } catch (err) {
+      if (this.transcriptionRun !== run) return;
+      pendingEvents.length = 0;
+      run.done = true;
+      run.owner = null;
       const message = api.extractErrorMessage(err);
       this.pipeline.active = false;
       this.pipeline.error = message;
@@ -470,7 +511,10 @@ export class MeetupStore {
     }
   }
 
-  private handleTranscribeEvent(ev: TranscribeEvent): void {
+  private handleTranscribeEvent(run: TranscriptionRun, ev: TranscribeEvent): void {
+    if (run.done || this.transcriptionRun !== run) return;
+    if ("projectId" in ev.data && ev.data.projectId !== run.projectId) return;
+
     switch (ev.event) {
       case "stage":
         this.pipeline.stage = ev.data.stage;
@@ -488,38 +532,46 @@ export class MeetupStore {
         break;
 
       case "segmentBatch":
-        if (this.activeProject) {
-          this.appendStreamedSegments(ev.data.segments);
+        if (run.owner && this.activeProject === run.owner) {
+          this.appendStreamedSegments(run.owner, ev.data.segments);
         }
         break;
 
-      case "completed":
+      case "completed": {
+        run.done = true;
+        run.succeeded = true;
         this.pipeline.active = false;
         this.pipeline.stage = "completed";
         this.pipeline.percent = 100;
         this.pipeline.speedXrt = ev.data.speedXrt;
         this.pipeline.deviceLabel = ev.data.deviceLabel;
-        if (this.activeProject && this.activeProject.summary.id === ev.data.projectId) {
-          this.activeProject.summary.durationMs = ev.data.durationMs;
-          this.activeProject.summary.deviceLabel = ev.data.deviceLabel;
-          this.activeProject.summary.segmentCount = ev.data.totalSegments;
+        const view = this.activeProject;
+        if (view?.summary.id === ev.data.projectId) {
+          if (view !== run.owner) void this.refreshReopenedTranscript(run, view);
+          view.summary.durationMs = ev.data.durationMs;
+          view.summary.deviceLabel = ev.data.deviceLabel;
+          view.summary.segmentCount = ev.data.totalSegments;
         }
+        run.owner = null;
         this.showToast(
           `расшифровка завершена · ${ev.data.speedXrt.toFixed(1)}xRT`,
           "success",
         );
-        void api.listProjects().then((list) => {
-          this.projects = list;
-        });
+        this.refreshProjectsAfterTranscription(run);
         break;
+      }
 
       case "cancelled":
+        run.done = true;
+        run.owner = null;
         this.pipeline.active = false;
         this.pipeline.stage = "";
         this.showToast("расшифровка остановлена", "info");
         break;
 
       case "failed":
+        run.done = true;
+        run.owner = null;
         this.pipeline.active = false;
         this.pipeline.error = ev.data.message;
         this.showToast(ev.data.message, "error");
@@ -527,17 +579,36 @@ export class MeetupStore {
     }
   }
 
-  private appendStreamedSegments(batch: DialogueSegment[]): void {
-    if (!this.activeProject) return;
+  private refreshProjectsAfterTranscription(run: TranscriptionRun): void {
+    const refresh = ++run.listRefresh;
+    void api.listProjects().then((list) => {
+      if (this.transcriptionRun === run && run.listRefresh === refresh) this.projects = list;
+    }).catch(() => undefined);
+  }
+
+  private async refreshReopenedTranscript(run: TranscriptionRun, view: ProjectDetail): Promise<void> {
+    try {
+      const detail = await api.getProject(view.summary.id);
+      if (!detail || this.transcriptionRun !== run || this.activeProject !== view) return;
+      view.segments = detail.segments;
+      view.speakers = detail.speakers;
+    } catch {
+      if (this.transcriptionRun === run && this.activeProject === view) {
+        this.showToast("откройте проект снова, чтобы увидеть готовую расшифровку", "info");
+      }
+    }
+  }
+
+  private appendStreamedSegments(project: ProjectDetail, batch: DialogueSegment[]): void {
     for (const seg of batch) {
-      this.activeProject.segments.push(seg);
-      if (!this.activeProject.speakers.some((s) => s.speakerId === seg.speakerId)) {
+      project.segments.push(seg);
+      if (!project.speakers.some((s) => s.speakerId === seg.speakerId)) {
         const meta: SpeakerMeta = {
           speakerId: seg.speakerId,
           displayName: `спикер ${seg.speakerId}`,
           colorIndex: (seg.speakerId - 1) % 6,
         };
-        this.activeProject.speakers.push(meta);
+        project.speakers.push(meta);
       }
     }
   }

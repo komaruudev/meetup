@@ -239,7 +239,7 @@ export type TranscribeEvent =
     }
   | {
       event: "segmentBatch";
-      data: { segments: DialogueSegment[] };
+      data: { projectId: string; segments: DialogueSegment[] };
     }
   | {
       event: "completed";

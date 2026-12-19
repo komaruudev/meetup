@@ -51,6 +51,7 @@ pub enum TranscribeEvent {
         device_label: String,
     },
     SegmentBatch {
+        project_id: String,
         segments: Vec<DialogueSegment>,
     },
     Completed {
@@ -596,6 +597,7 @@ impl InferenceWorker {
             AsrCallbacks {
                 on_batch: &mut |batch| {
                     let _ = job.channel.send(TranscribeEvent::SegmentBatch {
+                        project_id: job.project_id.clone(),
                         segments: batch.to_vec(),
                     });
                 },
@@ -634,6 +636,14 @@ impl InferenceWorker {
             .save_project_segments(&job.project_id, &all_segments)
         {
             tracing::error!("failed to persist segments: {err}");
+            let _ = job.channel.send(TranscribeEvent::Failed {
+                project_id: job.project_id,
+                message: format!("не удалось сохранить расшифровку: {err}"),
+            });
+            if job.unload_vram_after_run {
+                self.unload_all();
+            }
+            return;
         }
 
         // Cache 16 kHz PCM & speaker intervals in worker memory for instant follow-up passes.
