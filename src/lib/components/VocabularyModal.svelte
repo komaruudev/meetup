@@ -231,10 +231,7 @@
 
   function handleBoostChange(ev: Event) {
     const val = Number((ev.currentTarget as HTMLInputElement).value);
-    void appStore.persistSettings({
-      ...appStore.settings,
-      vocabBoostStrength: val,
-    });
+    void appStore.persistSettings({ vocabBoostStrength: val });
   }
 </script>
 
@@ -356,7 +353,7 @@
               сила влияния словаря
             </label>
             <span class="font-mono-tabular text-[11.5px] text-[#A8C7FA]">
-              {Math.round(appStore.settings.vocabBoostStrength * 100)}%
+              {Math.round(appStore.settingsPreview.vocabBoostStrength * 100)}%
             </span>
           </div>
           <input
@@ -365,7 +362,7 @@
             min="0"
             max="1"
             step="0.05"
-            value={appStore.settings.vocabBoostStrength}
+            value={appStore.settingsPreview.vocabBoostStrength}
             oninput={handleBoostChange}
             class="calm-slider w-full"
           />

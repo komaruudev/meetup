@@ -81,8 +81,7 @@
   });
 
   function updateSetting<K extends keyof AppSettings>(key: K, value: AppSettings[K]) {
-    const next: AppSettings = { ...appStore.settings, [key]: value };
-    void appStore.persistSettings(next);
+    void appStore.persistSettings({ [key]: value });
   }
 
   function buildAiSettingsSnapshot(): AiSettings {
@@ -141,7 +140,7 @@
   }
 
   async function handlePickModelsDir() {
-    const picked = await pickModelsDirectory(appStore.settings.modelsDir);
+    const picked = await pickModelsDirectory(appStore.settingsPreview.modelsDir);
     if (picked) {
       updateSetting("modelsDir", picked);
     }
@@ -177,7 +176,7 @@
   }
 
   function currentDeviceSelectValue(): string {
-    const pref = appStore.settings.devicePreference;
+    const pref = appStore.settingsPreview.devicePreference;
     if (pref.mode === "auto") return "auto";
     if (pref.mode === "cpu") return "cpu";
     return `device:${pref.deviceId}`;
@@ -309,7 +308,7 @@
             </label>
             <select
               id="asr-select"
-              value={appStore.settings.activeAsrModel ?? appStore.asrModels[0]?.id ?? ""}
+              value={appStore.settingsPreview.activeAsrModel ?? appStore.asrModels[0]?.id ?? ""}
               onchange={(e) =>
                 updateSetting(
                   "activeAsrModel",
@@ -335,10 +334,10 @@
               <button
                 type="button"
                 role="switch"
-                aria-checked={appStore.settings.diarizationEnabled}
+                aria-checked={appStore.settingsPreview.diarizationEnabled}
                 aria-label="разделять спикеров"
                 onclick={() =>
-                  updateSetting("diarizationEnabled", !appStore.settings.diarizationEnabled)}
+                  updateSetting("diarizationEnabled", !appStore.settingsPreview.diarizationEnabled)}
                 class="pixel-switch"
               >
                 <span class="pixel-switch-thumb"></span>
@@ -351,9 +350,9 @@
               </label>
               <select
                 id="spk-hint"
-                value={appStore.settings.speakerCountHint === null
+                value={appStore.settingsPreview.speakerCountHint === null
                   ? "auto"
-                  : String(appStore.settings.speakerCountHint)}
+                  : String(appStore.settingsPreview.speakerCountHint)}
                 onchange={(e) => {
                   const v = (e.currentTarget as HTMLSelectElement).value;
                   updateSetting("speakerCountHint", v === "auto" ? null : Number(v));
@@ -399,7 +398,7 @@
               </div>
             </div>
             <p class="font-mono-tabular text-[11.5px] text-[#9AA0A6] truncate">
-              {appStore.settings.modelsDir || "не задана"}
+              {appStore.settingsPreview.modelsDir || "не задана"}
             </p>
           </div>
 
@@ -649,7 +648,7 @@
                 потоки процессора
               </label>
               <span class="font-mono-tabular text-[13px] text-[#A8C7FA]">
-                {appStore.settings.cpuThreads}
+                {appStore.settingsPreview.cpuThreads}
               </span>
             </div>
             <input
@@ -658,7 +657,7 @@
               min="1"
               max={maxThreads}
               step="1"
-              value={appStore.settings.cpuThreads}
+              value={appStore.settingsPreview.cpuThreads}
               oninput={(e) =>
                 updateSetting("cpuThreads", Number((e.currentTarget as HTMLInputElement).value))}
               class="calm-slider w-full"
@@ -675,10 +674,10 @@
             <button
               type="button"
               role="switch"
-              aria-checked={appStore.settings.unloadVramAfterRun}
+              aria-checked={appStore.settingsPreview.unloadVramAfterRun}
               aria-label="выгружать модель из VRAM после завершения"
               onclick={() =>
-                updateSetting("unloadVramAfterRun", !appStore.settings.unloadVramAfterRun)}
+                updateSetting("unloadVramAfterRun", !appStore.settingsPreview.unloadVramAfterRun)}
               class="pixel-switch"
             >
               <span class="pixel-switch-thumb"></span>
@@ -707,7 +706,7 @@
             </div>
             <select
               id="lang-select"
-              value={appStore.settings.language}
+              value={appStore.settingsPreview.language}
               onchange={(e) =>
                 updateSetting("language", (e.currentTarget as HTMLSelectElement).value)}
               class="glass-input rounded-[12px] px-3 py-2 text-[13px]"
@@ -724,7 +723,7 @@
                 порог детектора речи (VAD)
               </label>
               <span class="font-mono-tabular text-[13px] text-[#A8C7FA]">
-                {appStore.settings.vadThreshold.toFixed(2)}
+                {appStore.settingsPreview.vadThreshold.toFixed(2)}
               </span>
             </div>
             <input
@@ -733,7 +732,7 @@
               min="0.15"
               max="0.85"
               step="0.01"
-              value={appStore.settings.vadThreshold}
+              value={appStore.settingsPreview.vadThreshold}
               oninput={(e) =>
                 updateSetting("vadThreshold", Number((e.currentTarget as HTMLInputElement).value))}
               class="calm-slider w-full"
@@ -754,7 +753,7 @@
                   type="button"
                   onclick={() => updateSetting("decodeMode", mode.id)}
                   class={`rounded-[14px] border p-3.5 text-left calm-transition cursor-pointer ${
-                    appStore.settings.decodeMode === mode.id
+                    appStore.settingsPreview.decodeMode === mode.id
                       ? "bg-[#A8C7FA]/12 border-[#A8C7FA]/38"
                       : "bg-white/[0.025] border-white/[0.07] hover:bg-white/[0.05]"
                   }`}

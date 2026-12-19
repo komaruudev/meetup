@@ -80,6 +80,13 @@ const IDLE_PIPELINE: PipelineStatus = {
 export class MeetupStore {
   ready = $state(false);
   settings = $state<AppSettings>({ ...DEFAULT_SETTINGS });
+  private pendingSettings = $state.raw<Partial<AppSettings>>({});
+  private savingSettings = $state.raw<Partial<AppSettings>>({});
+  private settingsWrite: Promise<void> | null = null;
+  private modelProbe = 0;
+  private ffmpegProbe = 0;
+
+  settingsPreview = $derived({ ...this.settings, ...this.savingSettings, ...this.pendingSettings });
   aiSettings = $state<AiSettings>({ ...DEFAULT_AI_SETTINGS });
   hardware = $state<HardwareSummary | null>(null);
   ffmpeg = $state<FfmpegStatus>({
@@ -1011,22 +1018,65 @@ export class MeetupStore {
 
   // --- Settings, Models & Vocabulary ---
 
-  async persistSettings(next: AppSettings): Promise<void> {
+  persistSettings(patch: Partial<AppSettings>): Promise<void> {
+    if (Object.keys(patch).length === 0) return Promise.resolve();
+    this.pendingSettings = { ...this.pendingSettings, ...patch };
+    this.settingsWrite ??= this.flushSettings();
+    return this.settingsWrite;
+  }
+
+  private async flushSettings(): Promise<void> {
     try {
-      this.settings = await api.saveSettings(next);
-      this.models = await api.scanModels(this.settings.modelsDir);
-      this.ffmpeg = await api.checkFfmpeg(this.settings.ffmpegPath);
-    } catch (err) {
-      this.showToast(api.extractErrorMessage(err), "error");
+      while (Object.keys(this.pendingSettings).length > 0) {
+        const patch = this.pendingSettings;
+        this.savingSettings = patch;
+        this.pendingSettings = {};
+        const previous = this.settings;
+        try {
+          const saved = await api.saveSettings({ ...previous, ...patch });
+          this.settings = saved;
+          if (saved.modelsDir !== previous.modelsDir) void this.scanCurrentSettingsModels(false);
+          if (saved.ffmpegPath !== previous.ffmpegPath) void this.checkCurrentSettingsFfmpeg();
+        } catch (error) {
+          this.showToast(api.extractErrorMessage(error), "error");
+        } finally {
+          this.savingSettings = {};
+        }
+      }
+    } finally {
+      this.settingsWrite = null;
     }
   }
 
   async rescanModels(): Promise<void> {
+    await this.scanCurrentSettingsModels(true);
+  }
+
+  private async scanCurrentSettingsModels(showCount: boolean): Promise<void> {
+    const directory = this.settings.modelsDir;
+    const probe = ++this.modelProbe;
     try {
-      this.models = await api.scanModels(this.settings.modelsDir);
-      this.showToast(`найдено моделей: ${this.models.length}`, "info");
-    } catch (err) {
-      this.showToast(api.extractErrorMessage(err), "error");
+      const models = await api.scanModels(directory);
+      if (this.modelProbe !== probe || this.settings.modelsDir !== directory) return;
+      this.models = models;
+      if (showCount) this.showToast(`найдено моделей: ${models.length}`, "info");
+    } catch (error) {
+      if (this.modelProbe === probe && this.settings.modelsDir === directory) {
+        this.showToast(api.extractErrorMessage(error), "error");
+      }
+    }
+  }
+
+  private async checkCurrentSettingsFfmpeg(): Promise<void> {
+    const path = this.settings.ffmpegPath;
+    const probe = ++this.ffmpegProbe;
+    try {
+      const ffmpeg = await api.checkFfmpeg(path);
+      if (this.ffmpegProbe === probe && this.settings.ffmpegPath === path) this.ffmpeg = ffmpeg;
+    } catch (error) {
+      if (this.ffmpegProbe === probe && this.settings.ffmpegPath === path) {
+        this.showToast(api.extractErrorMessage(error), "error");
+      }
     }
   }
 
