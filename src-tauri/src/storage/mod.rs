@@ -724,6 +724,67 @@ impl Storage {
         Ok(())
     }
 
+    /// Reassign a single primary-transcript segment to a speaker in the same project.
+    ///
+    /// # Errors
+    /// Returns an error if the segment or speaker is missing, the assignment is stale,
+    /// or the existing word timing data cannot be read.
+    pub fn reassign_segment_speaker(
+        &self,
+        project_id: &str,
+        segment_id: &str,
+        expected_speaker_id: i32,
+        speaker_id: i32,
+    ) -> AppResult<DialogueSegment> {
+        let mut conn = self.connect()?;
+        let transaction =
+            conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let belongs_to_project: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM speakers WHERE project_id = ?1 AND speaker_id = ?2)",
+            params![project_id, speaker_id],
+            |row| row.get(0),
+        )?;
+        if !belongs_to_project {
+            return Err(MeetupError::InvalidInput(
+                "спикер не найден в проекте".to_string(),
+            ));
+        }
+
+        let (start_ms, end_ms, text, words_json): (i64, i64, String, String) = transaction
+            .query_row(
+                "SELECT start_ms, end_ms, text, words_json FROM segments
+                 WHERE id = ?1 AND project_id = ?2 AND speaker_id = ?3",
+                params![segment_id, project_id, expected_speaker_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                MeetupError::InvalidInput("реплика изменилась или недоступна".to_string())
+            })?;
+
+        let mut words: Vec<TimedWord> = serde_json::from_str(&words_json)?;
+        for word in &mut words {
+            word.speaker_id = speaker_id;
+        }
+        let updated_words = serde_json::to_string(&words)?;
+        transaction.execute(
+            "UPDATE segments SET speaker_id = ?3, words_json = ?4
+             WHERE id = ?1 AND project_id = ?2",
+            params![segment_id, project_id, speaker_id, updated_words],
+        )?;
+        transaction.commit()?;
+
+        Ok(DialogueSegment {
+            id: segment_id.to_string(),
+            speaker_id,
+            start_ms,
+            end_ms,
+            text,
+            words,
+        })
+    }
+
     /// Rename a meetup project title.
     ///
     /// # Errors
@@ -1411,6 +1472,80 @@ mod tests {
             reopened.list_project_bookmarks(&second.id)?,
             [bookmark(12_345, None)]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn reassigns_one_segment_and_its_words_without_rewriting_history() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("test.db");
+        let models = dir.path().join("models");
+        let storage = Storage::open(&db_path, &models)?;
+        let first = storage.create_project("first", "first.mp4", 9_000, None, None, None)?;
+        let second = storage.create_project("second", "second.mp4", 9_000, None, None, None)?;
+        storage.rename_speaker(&first.id, 2, "second speaker")?;
+        storage.rename_speaker(&second.id, 3, "different project")?;
+        let segments = [
+            DialogueSegment {
+                id: "target".to_string(),
+                speaker_id: 1,
+                start_ms: 100,
+                end_ms: 900,
+                text: "Tokio".to_string(),
+                words: vec![TimedWord {
+                    text: "Tokio".to_string(),
+                    start_ms: 100,
+                    end_ms: 900,
+                    speaker_id: 1,
+                }],
+            },
+            DialogueSegment {
+                id: "keep".to_string(),
+                speaker_id: 1,
+                start_ms: 1_000,
+                end_ms: 2_000,
+                text: "Rust".to_string(),
+                words: Vec::new(),
+            },
+        ];
+        storage.save_project_segments(&first.id, &segments)?;
+        storage.save_transcript_pass(&first.id, 2, "test", "test", &segments)?;
+
+        assert!(storage
+            .reassign_segment_speaker(&first.id, "target", 1, 3)
+            .is_err());
+        assert!(storage
+            .reassign_segment_speaker(&second.id, "target", 1, 3)
+            .is_err());
+        let updated = storage.reassign_segment_speaker(&first.id, "target", 1, 2)?;
+        assert_eq!(updated.speaker_id, 2);
+        assert_eq!(updated.words[0].speaker_id, 2);
+        assert_eq!(updated.words[0].start_ms, 100);
+        assert_eq!(updated.text, "Tokio");
+        assert!(storage
+            .reassign_segment_speaker(&first.id, "target", 1, 2)
+            .is_err());
+
+        let reopened = Storage::open(&db_path, &models)?;
+        let current = reopened
+            .get_project(&first.id)?
+            .ok_or_else(|| MeetupError::InvalidInput("project should exist".to_string()))?;
+        assert_eq!(current.segments.len(), 2);
+        assert_eq!(current.segments[0], updated);
+        assert_eq!(current.segments[1], segments[1]);
+        assert_eq!(current.passes[0].segments, segments);
+        let hit = reopened.search_transcripts("Tokio", 1)?;
+        assert_eq!(hit[0].speaker_id, 2);
+
+        reopened.connect()?.execute(
+            "UPDATE segments SET words_json = 'broken' WHERE id = 'keep'",
+            [],
+        )?;
+        assert!(matches!(
+            reopened.reassign_segment_speaker(&first.id, "keep", 1, 2),
+            Err(MeetupError::Json(_))
+        ));
+        assert_eq!(reopened.search_transcripts("Rust", 1)?[0].speaker_id, 1);
         Ok(())
     }
 

@@ -15,7 +15,7 @@ use transcribe_cpp::CancelToken as NativeCancelToken;
 use crate::ai::{
     self, AiModelInfo, AiSettings, ConnectionTestResult, ProjectSummaryRecord, SummaryEvent,
 };
-use crate::diarization::SpeakerInterval;
+use crate::diarization::{DialogueSegment, SpeakerInterval};
 use crate::engine::{
     EngineHandle, MultiPassEvent, MultiPassJob, TranscribeEvent, TranscribeJob, MAX_EXTRA_PASSES,
 };
@@ -421,6 +421,23 @@ pub async fn rename_speaker(
     let storage = state.storage.clone();
     tokio::task::spawn_blocking(move || {
         storage.rename_speaker(&project_id, speaker_id, &display_name)
+    })
+    .await
+    .map_err(|e| CommandError::new("runtime", e.to_string()))?
+    .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn reassign_segment_speaker(
+    state: State<'_, AppState>,
+    project_id: String,
+    segment_id: String,
+    expected_speaker_id: i32,
+    speaker_id: i32,
+) -> CmdResult<DialogueSegment> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || {
+        storage.reassign_segment_speaker(&project_id, &segment_id, expected_speaker_id, speaker_id)
     })
     .await
     .map_err(|e| CommandError::new("runtime", e.to_string()))?

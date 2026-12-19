@@ -25,6 +25,12 @@
       : null,
   );
   let speakerDraft = $state("");
+  let speakerCorrection = $state.raw<{ projectId: string; segmentId: string; from: number } | null>(null);
+  let replacement = $state<number | null>(null);
+  let savingCorrection = $state(false);
+  let replacementOptions = $derived(
+    appStore.activeProject?.speakers.filter((speaker) => speaker.speakerId !== speakerCorrection?.from) ?? [],
+  );
 
   let projectId = $derived(appStore.activeProject?.summary.id);
   let segments = $derived(appStore.activeProject?.segments ?? []);
@@ -49,6 +55,7 @@
     if (speakerSelection && selectedSpeakerId === null) speakerSelection = null;
     if (overviewProject !== null && overviewProject !== projectId) overviewProject = null;
     if (speakerRename && speakerRename.projectId !== projectId) speakerRename = null;
+    if (speakerCorrection && speakerCorrection.projectId !== projectId) speakerCorrection = null;
   });
 
   function selectSpeaker(value: string) {
@@ -174,6 +181,7 @@
   function openRename(speakerId: number) {
     const id = appStore.activeProject?.summary.id;
     if (!id) return;
+    speakerCorrection = null;
     speakerRename = { projectId: id, speakerId };
     speakerDraft = appStore.speakerNameMap.get(speakerId) ?? `спикер ${speakerId}`;
   }
@@ -183,6 +191,34 @@
     speakerRename = null;
     if (!rename || rename.projectId !== appStore.activeProject?.summary.id) return;
     await appStore.updateSpeakerName(rename.projectId, rename.speakerId, speakerDraft);
+  }
+
+  function canCorrectSpeaker(speakerId: number): boolean {
+    return !savingCorrection && !appStore.pipeline.active &&
+      (appStore.activeProject?.speakers.some((speaker) => speaker.speakerId !== speakerId) ?? false);
+  }
+
+  function startSpeakerCorrection(segment: DialogueSegment) {
+    if (!projectId || !canCorrectSpeaker(segment.speakerId)) return;
+    speakerRename = null;
+    speakerCorrection = { projectId, segmentId: segment.id, from: segment.speakerId };
+    replacement = null;
+  }
+
+  async function saveSpeakerCorrection(event: SubmitEvent) {
+    event.preventDefault();
+    const correction = speakerCorrection;
+    if (!correction || correction.projectId !== projectId || replacement === null ||
+        !canCorrectSpeaker(correction.from)) return;
+    savingCorrection = true;
+    try {
+      const saved = await appStore.reassignSegmentSpeaker(
+        correction.projectId, correction.segmentId, correction.from, replacement,
+      );
+      if (saved && speakerCorrection === correction) speakerCorrection = null;
+    } finally {
+      savingCorrection = false;
+    }
   }
 
   function speakerLabel(speakerId: number): string {
@@ -507,6 +543,30 @@
       {/key}
     {/if}
 
+    {#if speakerCorrection && speakerCorrection.projectId === projectId}
+      <form onsubmit={saveSpeakerCorrection} class="shrink-0 flex flex-wrap items-center gap-2 border-b border-white/[0.08] px-4 py-2">
+        <label for="replacement-speaker" class="text-[12px] text-[#9AA0A6]">
+          спикер выбранной реплики
+        </label>
+        <select
+          id="replacement-speaker"
+          bind:value={replacement}
+          disabled={savingCorrection || appStore.pipeline.active}
+          class="glass-input rounded-full px-3 py-1 text-[12px]"
+        >
+          <option value={null}>выберите спикера</option>
+          {#each replacementOptions as speaker (speaker.speakerId)}
+            <option value={speaker.speakerId}>{speakerOptionLabel(speaker.speakerId)}</option>
+          {/each}
+        </select>
+        <button type="submit" disabled={savingCorrection || replacement === null || appStore.pipeline.active} class="glass-btn-tonal rounded-full px-3 py-1 text-[12px] disabled:opacity-40">
+          сохранить
+        </button>
+        <button type="button" onclick={() => (speakerCorrection = null)} class="px-2 py-1 text-[12px] text-[#9AA0A6]">закрыть</button>
+        <p class="basis-full text-[11px] text-[#9AA0A6]">только текущая расшифровка, сохранённое саммари и прогоны не меняются</p>
+      </form>
+    {/if}
+
     <!-- Inline speaker rename floating bar when renaming a speaker -->
     {#if renamingSpeakerId !== null}
       <div class="px-5 py-2.5 bg-white/[0.045] border-b border-white/[0.08] flex items-center gap-2.5 shrink-0">
@@ -600,6 +660,18 @@
                     class="font-mono-tabular text-[11.5px] text-[#9AA0A6] hover:text-[#A8C7FA] px-2 py-0.5 rounded-full hover:bg-white/[0.06] calm-transition cursor-pointer"
                   >
                     {formatTimestamp(seg.startMs)}
+                  </button>
+                  <button
+                    type="button"
+                    onclick={() => startSpeakerCorrection(seg)}
+                    disabled={!canCorrectSpeaker(seg.speakerId)}
+                    title="сменить спикера этой реплики"
+                    aria-label="сменить спикера этой реплики"
+                    class="flex h-7 w-7 items-center justify-center rounded-full text-[#9AA0A6] hover:text-[#A8C7FA] hover:bg-white/[0.06] disabled:opacity-35 calm-transition cursor-pointer"
+                  >
+                    <svg class="h-3.5 w-3.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M2.5 5.25h10.75m0 0-2-2m2 2-2 2m2.25 3.5H2.75m0 0 2-2m-2 2 2 2" />
+                    </svg>
                   </button>
                   <button
                     type="button"

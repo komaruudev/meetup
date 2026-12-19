@@ -351,6 +351,31 @@ export class MeetupStore {
     }
   }
 
+  async reassignSegmentSpeaker(
+    projectId: string,
+    segmentId: string,
+    expectedSpeakerId: number,
+    speakerId: number,
+  ): Promise<boolean> {
+    if (this.activeProject?.summary.id !== projectId || this.pipeline.active) return false;
+    try {
+      const updated = await api.reassignSegmentSpeaker(projectId, segmentId, expectedSpeakerId, speakerId);
+      const project = this.activeProject;
+      if (project?.summary.id !== projectId) return false;
+      const index = project.segments.findIndex((segment) => segment.id === segmentId);
+      if (index >= 0 && project.segments[index].speakerId === expectedSpeakerId) {
+        project.segments[index] = updated;
+        this.showToast("спикер реплики изменён", "success");
+      }
+      return true;
+    } catch (error) {
+      if (this.activeProject?.summary.id === projectId) {
+        this.showToast(api.extractErrorMessage(error), "error");
+      }
+      return false;
+    }
+  }
+
   async startMediaTranscription(mediaPath: string, existingProjectId?: string): Promise<void> {
     if (!this.ffmpeg.found) {
       this.showToast("укажите путь к ffmpeg в настройках", "error");

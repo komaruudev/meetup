@@ -9,6 +9,7 @@ import type {
   AppSettings,
   BootstrapState,
   ConnectionTestResult,
+  DialogueSegment,
   DownloadEvent,
   ExportFormat,
   FfmpegStatus,
@@ -120,6 +121,17 @@ export async function renameSpeaker(
   displayName: string,
 ): Promise<void> {
   return invoke<void>("rename_speaker", { projectId, speakerId, displayName });
+}
+
+export async function reassignSegmentSpeaker(
+  projectId: string,
+  segmentId: string,
+  expectedSpeakerId: number,
+  speakerId: number,
+): Promise<DialogueSegment> {
+  return invoke<DialogueSegment>("reassign_segment_speaker", {
+    projectId, segmentId, expectedSpeakerId, speakerId,
+  });
 }
 
 export async function searchTranscripts(query: string): Promise<SearchHit[]> {
