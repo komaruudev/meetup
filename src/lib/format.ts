@@ -66,18 +66,20 @@ export function formatBookmarkList(bookmarks: readonly ProjectBookmark[]): strin
   }).join("\n");
 }
 
-/** Parse `MM:SS` or `HH:MM:SS` timestamp string into milliseconds. */
+/** Parse a `MM:SS` or `HH:MM:SS` timestamp with an optional fractional second. */
 export function parseTimestampToMs(raw: string): number | null {
   const trimmed = raw.trim();
   const wrapped = (trimmed.startsWith("[") && trimmed.endsWith("]")) ||
     (trimmed.startsWith("(") && trimmed.endsWith(")"));
   const value = wrapped ? trimmed.slice(1, -1) : trimmed;
-  if (!/^\d+:\d{1,2}(?::\d{1,2})?$/.test(value)) return null;
+  if (!/^\d+:\d{1,2}(?::\d{1,2})?(?:\.\d{1,3})?$/.test(value)) return null;
 
-  const [first, second, third] = value.split(":").map(Number);
+  const [clock, fraction = ""] = value.split(".");
+  const [first, second, third] = clock.split(":").map(Number);
   const seconds = third === undefined ? second : third;
   if (seconds >= 60 || (third !== undefined && second >= 60)) return null;
-  const ms = (third === undefined ? first * 60 + seconds : first * 3600 + second * 60 + seconds) * 1000;
+  const wholeSeconds = third === undefined ? first * 60 + seconds : first * 3600 + second * 60 + seconds;
+  const ms = wholeSeconds * 1000 + Number(fraction.padEnd(3, "0"));
   return Number.isSafeInteger(ms) ? ms : null;
 }
 

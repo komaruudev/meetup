@@ -4,7 +4,7 @@ import { createFrontendTestServer } from "./frontend-test-server.mjs";
 
 const vite = await createFrontendTestServer();
 
-const { addVocabularySuggestion, findBookmarks, findVocabularyConflicts, formatBookmarkList, formatTimestamp, formatTranscriptQuote, formatTranscriptQuotes, makeVocabularySuggestion, parseTimestampToMs } = await vite.ssrLoadModule("/src/lib/format.ts");
+const { addVocabularySuggestion, findBookmarks, findVocabularyConflicts, formatBookmarkList, formatBookmarkTime, formatTimestamp, formatTranscriptQuote, formatTranscriptQuotes, makeVocabularySuggestion, parseTimestampToMs } = await vite.ssrLoadModule("/src/lib/format.ts");
 const { findSummaryMatches, getMarkdownHeadings, getMarkdownSection, getSummaryChecklist, parseInlineTokens, parseMarkdownBlocks, toggleSavedSummaryTask } = await vite.ssrLoadModule("/src/lib/markdown.ts");
 
 test("accepts player timestamps and standalone timestamps copied from a quote", () => {
@@ -21,6 +21,18 @@ test("accepts player timestamps and standalone timestamps copied from a quote", 
 
   for (const ms of [0, 7_000, 3_599_000, 3_600_000, 91_100_000]) {
     assert.equal(parseTimestampToMs(formatTimestamp(ms)), ms);
+  }
+});
+
+test("pastes millisecond timestamps from bookmarks without losing precision", () => {
+  for (const ms of [0, 5, 987, 1000, 1234, 3_600_005, 43_092_001]) {
+    assert.equal(parseTimestampToMs(formatBookmarkTime(ms)), ms);
+  }
+  assert.equal(parseTimestampToMs("[01:23.4]"), 83_400);
+  assert.equal(parseTimestampToMs("(01:23.45)"), 83_450);
+  assert.equal(parseTimestampToMs("01:02:03.005"), 3_723_005);
+  for (const invalid of ["00:60.005", "01:60:00.1", "00:00.", "00:00.0001", "00:00.-5", "00:00.5e1"]) {
+    assert.equal(parseTimestampToMs(invalid), null, invalid);
   }
 });
 

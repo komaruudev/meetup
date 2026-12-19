@@ -197,7 +197,7 @@
     if (!canJump || jumpProjectId !== appStore.activeProject?.summary.id) return;
     const targetMs = parseTimestampToMs(jumpText);
     if (targetMs === null) {
-      jumpError = "введите таймкод, например 01:23 или 01:02:03";
+      jumpError = "введите таймкод, например 01:23, 01:23.456 или 01:02:03";
     } else if (targetMs > appStore.durationMs) {
       jumpError = "таймкод за пределами записи";
     } else {
