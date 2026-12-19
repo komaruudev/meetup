@@ -50,6 +50,20 @@
 
   <!-- Right: minimal calm navigation pills + native frameless window controls -->
   <div class="flex items-center gap-1.5 shrink-0">
+    {#if appStore.activeProject && appStore.stagedRecordings.length > 0}
+      {@const recording = appStore.stagedRecordings[0]}
+      <button
+        type="button"
+        onclick={() => appStore.startStagedRecording(recording)}
+        disabled={appStore.pipeline.active}
+        aria-label={`расшифровать следующий подготовленный файл: ${recording.name}`}
+        title={`далее: ${recording.name}`}
+        class="glass-chip rounded-full px-3 py-1 text-[12px] text-[#A8C7FA] flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+      >
+        <span class="max-w-[108px] xl:max-w-[168px] truncate">далее: {recording.name}</span>
+        <span class="font-mono-tabular text-[11px] text-[#9AA0A6]">{appStore.stagedRecordings.length}</span>
+      </button>
+    {/if}
     <button
       type="button"
       onclick={() => (appStore.projectsOpen = !appStore.projectsOpen)}
