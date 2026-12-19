@@ -19,7 +19,7 @@ const MAX_PREALLOC_SAMPLES: usize = 16_000 * 60 * 60 * 4;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Detection result for local `ffmpeg` and `ffprobe` binaries.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FfmpegStatus {
     pub found: bool,
@@ -32,19 +32,6 @@ pub struct FfmpegStatus {
 fn configure_hidden_command(cmd: &mut Command) {
     #[cfg(windows)]
     {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = cmd;
-    }
-}
-
-/// Apply platform-specific hidden window flags to synchronous `std::process::Command`.
-fn configure_hidden_std_command(cmd: &mut std::process::Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     #[cfg(not(windows))]
@@ -115,44 +102,51 @@ pub fn validate_relinked_media(path: &Path) -> AppResult<()> {
     Ok(())
 }
 
-/// Detect `ffmpeg` (and sibling `ffprobe`) from an optional user-configured path or system `PATH`.
-#[must_use]
-pub fn detect_ffmpeg(custom_path: Option<&str>) -> FfmpegStatus {
-    let candidates = build_ffmpeg_candidates(custom_path);
-
-    for candidate in candidates {
-        let mut cmd = std::process::Command::new(&candidate);
-        cmd.arg("-version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        configure_hidden_std_command(&mut cmd);
-
-        if let Ok(output) = cmd.output() {
-            if output.status.success() {
-                let first_line = String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .next()
-                    .unwrap_or("ffmpeg")
-                    .trim()
-                    .to_string();
-                let ffprobe = resolve_ffprobe_sibling(&candidate);
-                return FfmpegStatus {
-                    found: true,
-                    ffmpeg_path: Some(candidate.to_string_lossy().into_owned()),
-                    ffprobe_path: ffprobe.map(|p| p.to_string_lossy().into_owned()),
-                    version: Some(first_line),
-                };
-            }
+/// Detect local `FFmpeg` and its optional `FFprobe` companion within a shared time budget.
+pub async fn detect_ffmpeg(custom_path: Option<&str>) -> FfmpegStatus {
+    const DETECTION_BUDGET: Duration = Duration::from_secs(8);
+    let deadline = Instant::now() + DETECTION_BUDGET;
+    for candidate in build_ffmpeg_candidates(custom_path) {
+        if let Some(version) = executable_version(&candidate, deadline).await {
+            let ffprobe = resolve_ffprobe_sibling(&candidate, deadline).await;
+            return FfmpegStatus {
+                found: true,
+                ffmpeg_path: Some(candidate.to_string_lossy().into_owned()),
+                ffprobe_path: ffprobe.map(|p| p.to_string_lossy().into_owned()),
+                version: Some(version),
+            };
         }
     }
+    FfmpegStatus::default()
+}
 
-    FfmpegStatus {
-        found: false,
-        ffmpeg_path: None,
-        ffprobe_path: None,
-        version: None,
+async fn executable_version(executable: &Path, deadline: Instant) -> Option<String> {
+    const CANDIDATE_BUDGET: Duration = Duration::from_secs(2);
+    let budget = deadline
+        .saturating_duration_since(Instant::now())
+        .min(CANDIDATE_BUDGET);
+    if budget.is_zero() {
+        return None;
     }
+    let mut command = Command::new(executable);
+    command
+        .arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    configure_hidden_command(&mut command);
+    let (status, data) = collect_probe_output(command.spawn().ok()?, budget)
+        .await
+        .ok()?;
+    status.success().then(|| {
+        String::from_utf8_lossy(&data)
+            .lines()
+            .next()
+            .unwrap_or("ffmpeg")
+            .trim()
+            .to_string()
+    })
 }
 
 fn build_ffmpeg_candidates(custom_path: Option<&str>) -> Vec<PathBuf> {
@@ -169,32 +163,30 @@ fn build_ffmpeg_candidates(custom_path: Option<&str>) -> Vec<PathBuf> {
     list
 }
 
-fn resolve_ffprobe_sibling(ffmpeg: &Path) -> Option<PathBuf> {
-    if let Some(parent) = ffmpeg.parent() {
-        if !parent.as_os_str().is_empty() {
-            #[cfg(windows)]
-            let probe = parent.join("ffprobe.exe");
-            #[cfg(not(windows))]
-            let probe = parent.join("ffprobe");
-            if probe.is_file() {
-                return Some(probe);
-            }
+async fn resolve_ffprobe_sibling(ffmpeg: &Path, deadline: Instant) -> Option<PathBuf> {
+    let name = if cfg!(windows) {
+        "ffprobe.exe"
+    } else {
+        "ffprobe"
+    };
+    if let Some(parent) = ffmpeg
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        let sibling = parent.join(name);
+        let budget = deadline.saturating_duration_since(Instant::now());
+        if !budget.is_zero()
+            && matches!(
+                tokio::time::timeout(budget, tokio::fs::metadata(&sibling)).await,
+                Ok(Ok(metadata)) if metadata.is_file()
+            )
+        {
+            return Some(sibling);
         }
     }
-    #[cfg(windows)]
-    let fallback = PathBuf::from("ffprobe.exe");
-    #[cfg(not(windows))]
-    let fallback = PathBuf::from("ffprobe");
-
-    let mut cmd = std::process::Command::new(&fallback);
-    cmd.arg("-version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    configure_hidden_std_command(&mut cmd);
-    cmd.status()
-        .ok()
-        .filter(std::process::ExitStatus::success)
+    let fallback = PathBuf::from(name);
+    executable_version(&fallback, deadline)
+        .await
         .map(|_| fallback)
 }
 

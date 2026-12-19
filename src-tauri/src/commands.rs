@@ -186,30 +186,33 @@ pub struct MultipassBundleInfo {
 #[tauri::command]
 pub async fn get_bootstrap_state(state: State<'_, AppState>) -> CmdResult<BootstrapState> {
     let storage = state.storage.clone();
-    tokio::task::spawn_blocking(move || -> Result<BootstrapState, MeetupError> {
-        let settings = storage.load_settings()?;
-        let ai_settings = storage.load_ai_settings()?;
-        let hardware = hardware::discover_hardware();
-        let ffmpeg = media::detect_ffmpeg(settings.ffmpeg_path.as_deref());
-        let models = models::scan_models_dir(&settings.models_dir).unwrap_or_default();
-        let catalog = models::builtin_catalog();
-        let projects = storage.list_projects()?;
-        let vocab_profiles = storage.list_vocab_profiles()?;
+    let mut bootstrap =
+        tokio::task::spawn_blocking(move || -> Result<BootstrapState, MeetupError> {
+            let settings = storage.load_settings()?;
+            let ai_settings = storage.load_ai_settings()?;
+            let hardware = hardware::discover_hardware();
+            let ffmpeg = FfmpegStatus::default();
+            let models = models::scan_models_dir(&settings.models_dir).unwrap_or_default();
+            let catalog = models::builtin_catalog();
+            let projects = storage.list_projects()?;
+            let vocab_profiles = storage.list_vocab_profiles()?;
 
-        Ok(BootstrapState {
-            settings,
-            ai_settings,
-            hardware,
-            ffmpeg,
-            models,
-            catalog,
-            projects,
-            vocab_profiles,
+            Ok(BootstrapState {
+                settings,
+                ai_settings,
+                hardware,
+                ffmpeg,
+                models,
+                catalog,
+                projects,
+                vocab_profiles,
+            })
         })
-    })
-    .await
-    .map_err(|e| CommandError::new("runtime", e.to_string()))?
-    .map_err(CommandError::from)
+        .await
+        .map_err(|e| CommandError::new("runtime", e.to_string()))?
+        .map_err(CommandError::from)?;
+    bootstrap.ffmpeg = media::detect_ffmpeg(bootstrap.settings.ffmpeg_path.as_deref()).await;
+    Ok(bootstrap)
 }
 
 #[tauri::command]
@@ -220,10 +223,8 @@ pub async fn refresh_hardware() -> CmdResult<HardwareSummary> {
 }
 
 #[tauri::command]
-pub async fn check_ffmpeg(custom_path: Option<String>) -> CmdResult<FfmpegStatus> {
-    tokio::task::spawn_blocking(move || media::detect_ffmpeg(custom_path.as_deref()))
-        .await
-        .map_err(|e| CommandError::new("runtime", e.to_string()))
+pub async fn check_ffmpeg(custom_path: Option<String>) -> FfmpegStatus {
+    media::detect_ffmpeg(custom_path.as_deref()).await
 }
 
 #[tauri::command]
@@ -687,11 +688,10 @@ pub async fn start_transcription(
     check_transcription_cancellation(&async_cancel)?;
 
     // 1. Verify FFmpeg availability.
-    let ffmpeg_status = {
-        let custom = settings.ffmpeg_path.clone();
-        tokio::task::spawn_blocking(move || media::detect_ffmpeg(custom.as_deref()))
-            .await
-            .map_err(|e| CommandError::new("runtime", e.to_string()))?
+    let ffmpeg_status = tokio::select! {
+        biased;
+        () = async_cancel.cancelled() => return Err(CommandError::from(MeetupError::Cancelled)),
+        status = media::detect_ffmpeg(settings.ffmpeg_path.as_deref()) => status,
     };
     check_transcription_cancellation(&async_cancel)?;
     let ffmpeg_bin = ffmpeg_status.ffmpeg_path.ok_or_else(|| {
@@ -994,11 +994,10 @@ pub async fn run_additional_passes(
     let pcm = if has_cached {
         None
     } else {
-        let ffmpeg_status = {
-            let custom = settings.ffmpeg_path.clone();
-            tokio::task::spawn_blocking(move || media::detect_ffmpeg(custom.as_deref()))
-                .await
-                .map_err(|e| CommandError::new("runtime", e.to_string()))?
+        let ffmpeg_status = tokio::select! {
+            biased;
+            () = async_cancel.cancelled() => return Err(CommandError::from(MeetupError::Cancelled)),
+            status = media::detect_ffmpeg(settings.ffmpeg_path.as_deref()) => status,
         };
         let ffmpeg_bin = ffmpeg_status.ffmpeg_path.ok_or_else(|| {
             CommandError::new(
