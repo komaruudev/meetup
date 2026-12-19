@@ -495,7 +495,11 @@ export class MeetupStore {
     }
   }
 
-  async startMediaTranscription(mediaPath: string, existingProjectId?: string): Promise<void> {
+  async startMediaTranscription(
+    mediaPath: string,
+    existingProjectId?: string,
+    newProjectTitle?: string,
+  ): Promise<void> {
     if (this.pipeline.active) return;
     if (!this.ffmpeg.found) {
       this.showToast("укажите путь к ffmpeg в настройках", "error");
@@ -534,6 +538,7 @@ export class MeetupStore {
           if (run.projectId === null && "projectId" in event.data) pendingEvents.push(event);
           else this.handleTranscribeEvent(run, event);
         },
+        existingProjectId ? undefined : newProjectTitle,
       );
       if (this.transcriptionRun !== run) return;
 

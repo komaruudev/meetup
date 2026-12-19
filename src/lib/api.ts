@@ -202,12 +202,14 @@ export async function startTranscription(
   mediaPath: string,
   existingProjectId: string | null,
   onEvent: (event: TranscribeEvent) => void,
+  newProjectTitle?: string,
 ): Promise<{ project: ProjectSummary }> {
   const channel = new Channel<TranscribeEvent>();
   channel.onmessage = onEvent;
   return invoke<{ project: ProjectSummary }>("start_transcription", {
     mediaPath,
     existingProjectId,
+    newProjectTitle,
     channel,
   });
 }

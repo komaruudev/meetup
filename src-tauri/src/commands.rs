@@ -648,6 +648,7 @@ pub async fn start_transcription(
     state: State<'_, AppState>,
     media_path: String,
     existing_project_id: Option<String>,
+    new_project_title: Option<String>,
     channel: Channel<TranscribeEvent>,
 ) -> CmdResult<StartTranscriptionResponse> {
     let settings = state.storage.load_settings().map_err(CommandError::from)?;
@@ -713,10 +714,16 @@ pub async fn start_transcription(
         if let Some(detail) = maybe_existing {
             detail.summary
         } else {
-            create_new_project(&state.storage, &media_path, estimated_duration_ms).await?
+            create_new_project(&state.storage, &media_path, estimated_duration_ms, None).await?
         }
     } else {
-        create_new_project(&state.storage, &media_path, estimated_duration_ms).await?
+        create_new_project(
+            &state.storage,
+            &media_path,
+            estimated_duration_ms,
+            new_project_title.as_deref(),
+        )
+        .await?
     };
 
     // Cancel any previous run and register fresh cancellation tokens.
@@ -1239,12 +1246,21 @@ async fn create_new_project(
     storage: &Storage,
     media_path: &str,
     estimated_duration_ms: Option<u64>,
+    requested_title: Option<&str>,
 ) -> CmdResult<ProjectSummary> {
-    let title = Path::new(media_path)
+    let file_title = Path::new(media_path)
         .file_stem()
         .and_then(|s| s.to_str())
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or("Новый митап")
+        .unwrap_or("Новый митап");
+    let title = requested_title
+        .map(str::trim)
+        .filter(|title| {
+            !title.is_empty()
+                && title.chars().nth(160).is_none()
+                && !title.chars().any(char::is_control)
+        })
+        .unwrap_or(file_title)
         .to_string();
     let dur_i64 = i64::try_from(estimated_duration_ms.unwrap_or(0)).unwrap_or(0);
     let media_owned = media_path.to_string();

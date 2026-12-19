@@ -14,6 +14,8 @@
   let hasVisualTrack = $state(true);
   let mediaLoadFailed = $state(false);
   let pickingRecording = $state(false);
+  let retranscribeFor = $state<string | null>(null);
+  let retranscribeOpen = $derived(retranscribeFor !== null && retranscribeFor === appStore.activeProject?.summary.id);
   let mediaErrorCode = $state<number | null>(null);
   let recordingCheck = $state<"found" | "unavailable" | "error" | null>(null);
   let checkingRecording = $state(false);
@@ -444,12 +446,21 @@
     await appStore.updateSpeakerName(rename.projectId, rename.speakerId, speakerDraft);
   }
 
-  async function handleRetranscribe() {
-    if (!appStore.activeProject || appStore.pipeline.active) return;
-    await appStore.startMediaTranscription(
-      appStore.activeProject.summary.mediaPath,
-      appStore.activeProject.summary.id,
-    );
+  $effect.pre(() => {
+    if (retranscribeFor !== null && !retranscribeOpen) retranscribeFor = null;
+  });
+
+  async function handleRetranscribe(asNew: boolean) {
+    const source = appStore.activeProject?.summary;
+    if (!source || retranscribeFor !== source.id || appStore.pipeline.active) return;
+    const { id, mediaPath, title } = source;
+    retranscribeFor = null;
+    if (asNew) {
+      const base = [...title.replace(/[\u0000-\u001f\u007f]/g, " ")].slice(0, 120).join("").trim();
+      await appStore.startMediaTranscription(mediaPath, undefined, `${base || "запись"} (новая расшифровка)`);
+    } else {
+      await appStore.startMediaTranscription(mediaPath, id);
+    }
   }
 </script>
 
@@ -859,7 +870,9 @@
         <button
           type="button"
           disabled={appStore.pipeline.active}
-          onclick={handleRetranscribe}
+          onclick={() => (retranscribeFor = retranscribeOpen ? null : appStore.activeProject?.summary.id ?? null)}
+          aria-expanded={retranscribeOpen}
+          aria-controls={retranscribeOpen ? "retranscribe-options" : undefined}
           title="повторить основную расшифровку с нуля"
           class="glass-chip rounded-full px-3 py-1.5 text-[12px] text-[#9AA0A6] hover:text-[#E8EAED] disabled:opacity-35 shrink-0 cursor-pointer flex items-center gap-1.5"
         >
@@ -870,6 +883,16 @@
           <span>перезапустить</span>
         </button>
       </div>
+
+      {#if retranscribeOpen}
+        <div id="retranscribe-options" class="rounded-[14px] border border-white/[0.08] px-3 py-2 text-[12px]">
+          <p class="mb-2 text-[#9AA0A6]">новый проект использует тот же файл, исходная расшифровка не меняется</p>
+          <div class="flex flex-wrap gap-1.5">
+            <button type="button" onclick={() => handleRetranscribe(true)} disabled={appStore.pipeline.active} class="glass-btn-tonal rounded-full px-3 py-1 cursor-pointer disabled:opacity-40">новая расшифровка</button>
+            <button type="button" onclick={() => handleRetranscribe(false)} disabled={appStore.pipeline.active} class="glass-chip rounded-full px-3 py-1 cursor-pointer disabled:opacity-40">заменить текст этой записи</button>
+          </div>
+        </div>
+      {/if}
 
       {#if appStore.activeProject.speakers.length > 0}
         <div class="pt-3 border-t border-white/[0.07] flex flex-col gap-2.5">
