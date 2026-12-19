@@ -15,6 +15,9 @@
   let textDraft = $state("");
   let enabledDraft = $state(true);
   let exporting = $state(false);
+  let mutatingProfile = $state(false);
+  let editorVersion = 0;
+  let presentationVersion = 0;
 
   let selectedProfile = $derived(
     appStore.vocabProfiles.find((p) => p.id === selectedId) ?? null,
@@ -49,6 +52,7 @@
   }
 
   function selectProfile(profile: VocabProfile) {
+    editorVersion += 1;
     selectedId = profile.id;
     nameDraft = profile.name;
     textDraft = formatVocabText(profile.entries);
@@ -56,59 +60,105 @@
   }
 
   function startNewProfile() {
+    editorVersion += 1;
     selectedId = "";
     nameDraft = "новый словарь";
     textDraft = "Kubernetes | кубернетес, кубер\nClickHouse | кликхаус";
     enabledDraft = true;
   }
 
+  function closeVocabulary() {
+    presentationVersion += 1;
+    appStore.vocabOpen = false;
+  }
+
   async function toggleProfileEnabled(profile: VocabProfile) {
-    const updated: VocabProfile = { ...profile, enabled: !profile.enabled };
-    const saved = await appStore.saveVocabProfile(updated);
-    if (saved && selectedId === saved.id) {
-      enabledDraft = saved.enabled;
+    if (mutatingProfile) return;
+    const origin = editorVersion;
+    const view = presentationVersion;
+    const enabled = enabledDraft;
+    mutatingProfile = true;
+    try {
+      const updated: VocabProfile = { ...profile, enabled: !profile.enabled };
+      const saved = await appStore.saveVocabProfile(updated);
+      if (saved && selectedId === saved.id && editorVersion === origin &&
+          presentationVersion === view && enabledDraft === enabled) {
+        enabledDraft = saved.enabled;
+      }
+    } finally {
+      mutatingProfile = false;
     }
   }
 
   async function handleSave() {
-    const trimmedName = nameDraft.trim() || "без названия";
-    const entries = parseVocabText(textDraft);
-    const saved = await appStore.saveVocabProfile({
-      id: selectedId ?? "",
-      name: trimmedName,
-      enabled: enabledDraft,
-      entries,
-      updatedAt: Math.floor(Date.now() / 1000),
-    });
-    if (saved) {
-      selectProfile(saved);
+    if (mutatingProfile || selectedId === null) return;
+    const origin = editorVersion;
+    const view = presentationVersion;
+    const original = { id: selectedId, name: nameDraft, text: textDraft, enabled: enabledDraft };
+    mutatingProfile = true;
+    try {
+      const saved = await appStore.saveVocabProfile({
+        id: original.id,
+        name: original.name.trim() || "без названия",
+        enabled: original.enabled,
+        entries: parseVocabText(original.text),
+        updatedAt: Math.floor(Date.now() / 1000),
+      });
+      if (!saved) return;
+      if (editorVersion === origin && selectedId === original.id) {
+        if (original.id === "") selectedId = saved.id;
+        if (presentationVersion === view && nameDraft === original.name &&
+            textDraft === original.text && enabledDraft === original.enabled) {
+          selectProfile(saved);
+        }
+      }
       appStore.showToast("словарь сохранён", "success");
+    } finally {
+      mutatingProfile = false;
     }
   }
 
   async function handleDelete() {
-    if (!selectedId) return;
-    const toDelete = selectedId;
-    await appStore.removeVocabProfile(toDelete);
-    if (appStore.vocabProfiles.length > 0) {
-      selectProfile(appStore.vocabProfiles[0]);
-    } else {
-      selectedId = null;
-      nameDraft = "";
-      textDraft = "";
+    if (!selectedId || mutatingProfile) return;
+    const id = selectedId;
+    const origin = editorVersion;
+    const view = presentationVersion;
+    const original = { name: nameDraft, text: textDraft, enabled: enabledDraft };
+    mutatingProfile = true;
+    try {
+      if (!(await appStore.removeVocabProfile(id)) || selectedId !== id) return;
+      if (editorVersion !== origin || presentationVersion !== view || nameDraft !== original.name ||
+          textDraft !== original.text || enabledDraft !== original.enabled) {
+        selectedId = "";
+        return;
+      }
+      if (appStore.vocabProfiles.length > 0) {
+        selectProfile(appStore.vocabProfiles[0]);
+      } else {
+        editorVersion += 1;
+        selectedId = null;
+        nameDraft = "";
+        textDraft = "";
+      }
+    } finally {
+      mutatingProfile = false;
     }
   }
 
   async function handleImport() {
+    const origin = editorVersion;
+    const view = presentationVersion;
+    const current = () => editorVersion === origin && presentationVersion === view && appStore.vocabOpen;
     try {
       const path = await pickVocabImportFile();
-      if (!path) return;
+      if (!path || !current()) return;
       const imported = await importVocabFile(path);
+      if (!current()) return;
       const formatted = formatVocabText(imported);
       textDraft = textDraft.trim() ? `${textDraft.trim()}\n${formatted}` : formatted;
       appStore.showToast(`добавлено терминов: ${imported.length}`, "success");
     } catch (err) {
-      appStore.showToast(extractErrorMessage(err), "error");
+      if (current()) appStore.showToast(extractErrorMessage(err), "error");
     }
   }
 
@@ -141,7 +191,7 @@
 <svelte:window
   onkeydown={(e) => {
     if (e.key === "Escape" && appStore.vocabOpen) {
-      appStore.vocabOpen = false;
+      closeVocabulary();
     }
   }}
 />
@@ -150,7 +200,7 @@
   <button
     type="button"
     aria-label="закрыть словарь"
-    onclick={() => (appStore.vocabOpen = false)}
+    onclick={closeVocabulary}
     class="fixed inset-0 z-40 bg-black/55 cursor-default"
   ></button>
 
@@ -171,7 +221,7 @@
 
       <button
         type="button"
-        onclick={() => (appStore.vocabOpen = false)}
+        onclick={closeVocabulary}
         aria-label="закрыть"
         class="h-8 w-8 rounded-full flex items-center justify-center text-[#9AA0A6] hover:text-[#E8EAED] hover:bg-white/[0.09] calm-transition cursor-pointer"
       >
@@ -237,7 +287,8 @@
                 aria-checked={prof.enabled}
                 aria-label={`активировать профиль ${prof.name}`}
                 onclick={() => toggleProfileEnabled(prof)}
-                class="pixel-switch"
+                disabled={mutatingProfile}
+                class="pixel-switch disabled:opacity-40"
               >
                 <span class="pixel-switch-thumb"></span>
               </button>
@@ -319,6 +370,7 @@
                 <button
                   type="button"
                   onclick={handleDelete}
+                  disabled={mutatingProfile}
                   class="rounded-full px-3.5 py-1.5 text-[12px] text-[#F28B82] hover:bg-[#F28B82]/12 calm-transition cursor-pointer"
                 >
                   удалить
@@ -329,6 +381,7 @@
             <button
               type="button"
               onclick={handleSave}
+              disabled={mutatingProfile}
               class="glass-btn-primary rounded-full font-medium px-5 py-1.5 text-[13px] cursor-pointer"
             >
               сохранить

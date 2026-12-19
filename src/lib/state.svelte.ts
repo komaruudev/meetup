@@ -1122,13 +1122,15 @@ export class MeetupStore {
     }
   }
 
-  async removeVocabProfile(profileId: string): Promise<void> {
+  async removeVocabProfile(profileId: string): Promise<boolean> {
     try {
       await api.deleteVocabProfile(profileId);
       this.vocabProfiles = this.vocabProfiles.filter((p) => p.id !== profileId);
       this.showToast("профиль удалён", "info");
+      return true;
     } catch (err) {
       this.showToast(api.extractErrorMessage(err), "error");
+      return false;
     }
   }
 }
