@@ -109,6 +109,23 @@ export function getMarkdownSection(
   return markdown.replace(/\r\n/g, "\n").split("\n").slice(heading.sourceLine, endLine).join("\n");
 }
 
+export function getSummaryChecklist(markdown: string, blocks: readonly MarkdownBlock[]) {
+  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  let total = 0;
+  const openLines: string[] = [];
+  for (const block of blocks) {
+    if (block.kind !== "list" || !block.tasks) continue;
+    for (const task of block.tasks) {
+      if (!task) continue;
+      const line = lines[task.sourceLine];
+      if (!line) continue;
+      total += 1;
+      if (!task.checked) openLines.push(line.trimStart());
+    }
+  }
+  return { total, remaining: openLines.length, markdown: openLines.join("\n") };
+}
+
 function taskMarker(line: string): RegExpExecArray | null {
   return /^(\s*[-*]\s+\[)([ xX])(\]\s+)(\S.*)$/.exec(line);
 }

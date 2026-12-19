@@ -13,7 +13,7 @@ const vite = await createServer({
 after(() => vite.close());
 
 const { addVocabularySuggestion, findVocabularyConflicts, formatBookmarkList, formatTimestamp, formatTranscriptQuote, formatTranscriptQuotes, makeVocabularySuggestion, parseTimestampToMs } = await vite.ssrLoadModule("/src/lib/format.ts");
-const { findSummaryMatches, getMarkdownHeadings, getMarkdownSection, parseInlineTokens, parseMarkdownBlocks, toggleSavedSummaryTask } = await vite.ssrLoadModule("/src/lib/markdown.ts");
+const { findSummaryMatches, getMarkdownHeadings, getMarkdownSection, getSummaryChecklist, parseInlineTokens, parseMarkdownBlocks, toggleSavedSummaryTask } = await vite.ssrLoadModule("/src/lib/markdown.ts");
 
 test("accepts player timestamps and standalone timestamps copied from a quote", () => {
   for (const [text, expected] of [
@@ -143,6 +143,17 @@ test("toggles one saved checklist marker without touching duplicates, fences, or
   assert.equal(toggleSavedSummaryTask(markdown, { sourceLine: 1, checked: true }), markdown.replace("*\t[X]", "*\t[ ]"));
   assert.equal(toggleSavedSummaryTask(markdown, { sourceLine: 1, checked: false }), null);
   assert.equal(toggleSavedSummaryTask(markdown, { sourceLine: 4, checked: false }), null);
+});
+
+test("copies only open tasks in document order without surrounding meeting notes", () => {
+  const markdown = "# Встреча\r\n\r\n  - [ ] **Позвонить** [01:23]\r\n- [x] закрытая\r\n- обычный пункт\r\n\r\n```\r\n- [ ] пример\r\n```\r\n\r\n* [ ] проверить";
+  assert.deepEqual(getSummaryChecklist(markdown, parseMarkdownBlocks(markdown)), {
+    total: 3, remaining: 2, markdown: "- [ ] **Позвонить** [01:23]\n* [ ] проверить",
+  });
+  const done = "- [X] готово";
+  assert.deepEqual(getSummaryChecklist(done, parseMarkdownBlocks(done)), {
+    total: 1, remaining: 0, markdown: "",
+  });
 });
 
 test("keeps invalid and code-formatted timestamps as text", () => {

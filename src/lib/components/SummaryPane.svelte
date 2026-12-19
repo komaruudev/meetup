@@ -1,6 +1,6 @@
 <script lang="ts">
   import { formatRelativeDate, pluralizePasses, pluralizeTerms } from "../format";
-  import { findSummaryMatches, getMarkdownHeadings, getMarkdownSection, parseMarkdownBlocks, toggleSavedSummaryTask, type InlineToken, type SummaryTask } from "../markdown";
+  import { findSummaryMatches, getMarkdownHeadings, getMarkdownSection, getSummaryChecklist, parseMarkdownBlocks, toggleSavedSummaryTask, type InlineToken, type SummaryTask } from "../markdown";
   import { appStore } from "../state.svelte";
   import type { SummaryExportFormat } from "../types";
 
@@ -81,6 +81,7 @@
     }
   }
   let outline = $derived(savedMarkdown ? getMarkdownHeadings(blocks) : []);
+  let checklist = $derived(savedMarkdown ? getSummaryChecklist(savedMarkdown, blocks) : null);
   let outlineSource = $derived(JSON.stringify([activeProject?.summary.id, savedMarkdown]));
   let searchMatches = $derived(searchOpen && savedMarkdown ? findSummaryMatches(blocks, searchQuery) : []);
   let activeMatch = $derived(searchMatches[matchIndex]);
@@ -93,6 +94,18 @@
       matchIndex = -1;
     }
   });
+
+  async function copyRemainingTasks() {
+    const snapshot = checklist;
+    const source = outlineSource;
+    if (!savedMarkdown || !snapshot?.remaining) return;
+    try {
+      await navigator.clipboard.writeText(snapshot.markdown);
+      if (outlineSource === source) appStore.showToast("открытые задачи скопированы", "success");
+    } catch {
+      if (outlineSource === source) appStore.showToast("не удалось скопировать задачи", "error");
+    }
+  }
 
   async function copySection(index: number) {
     if (!savedMarkdown) return;
@@ -576,6 +589,18 @@
             <button type="button" onclick={() => (summaryEditor = null)} disabled={savingSummaryEdit} class="px-2 py-1 text-[12px] text-[#9AA0A6] disabled:opacity-40">отменить</button>
           </div>
         </form>
+      {/if}
+
+      {#if checklist?.total}
+        <div class="mb-3 max-w-[68ch] flex flex-wrap items-center gap-2 text-[12px] text-[#9AA0A6]">
+          <span role="status">осталось задач: {checklist.remaining} из {checklist.total}</span>
+          <button
+            type="button"
+            onclick={copyRemainingTasks}
+            disabled={checklist.remaining === 0 || savingTask}
+            class="glass-chip rounded-full px-3 py-1 text-[12px] text-[#A8C7FA] cursor-pointer disabled:opacity-40"
+          >копировать открытые задачи</button>
+        </div>
       {/if}
 
       {#if outline.length > 0}
