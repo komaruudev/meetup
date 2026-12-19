@@ -2,7 +2,7 @@
   import { tick } from "svelte";
   import { checkProjectRecording, mediaAssetUrl } from "../api";
   import { formatTimestamp, mediaExtension, parseTimestampToMs, speakerTheme } from "../format";
-  import { readPlaybackProgress, recordPlaybackProgress } from "../playback-progress";
+  import { forgetPlaybackProgress, readPlaybackProgress, recordPlaybackProgress } from "../playback-progress";
   import { appStore } from "../state.svelte";
 
   let videoEl = $state<HTMLVideoElement | null>(null);
@@ -21,6 +21,7 @@
   let checkingRecording = $state(false);
   let mediaRevision = $state(0);
   let savedPosition = $state<number | null>(null);
+  let forgettingPosition = $state(false);
   let resumeDismissed = $state(false);
   let latestSample: { key: string; projectId: string; positionMs: number } | null = null;
   let lastSavedSample: { key: string; at: number; positionMs: number } | null = null;
@@ -86,6 +87,7 @@
     latestSample = null;
     lastSavedSample = null;
     savedPosition = null;
+    forgettingPosition = false;
     resumeDismissed = false;
     if (!id) return;
     let active = true;
@@ -95,8 +97,26 @@
     return () => { active = false; };
   });
 
+  async function forgetSavedPosition() {
+    const element = videoEl;
+    const project = appStore.activeProject?.summary.id;
+    if (!element || !project || !canResume || forgettingPosition) return;
+    forgettingPosition = true;
+    try {
+      await forgetPlaybackProgress(project);
+      if (isCurrentVideo(element)) {
+        savedPosition = null;
+        resumeDismissed = true;
+      }
+    } catch {
+      if (isCurrentVideo(element)) appStore.showToast("не удалось удалить сохранённую позицию", "error");
+    } finally {
+      if (isCurrentVideo(element)) forgettingPosition = false;
+    }
+  }
+
   function resumePlayback() {
-    if (!canResume || savedPosition === null) return;
+    if (!canResume || forgettingPosition || savedPosition === null) return;
     resumeDismissed = true;
     appStore.requestSeek(savedPosition);
   }
@@ -744,9 +764,14 @@
           </div>
         </div>
         {#if canResume && savedPosition !== null}
-          <button type="button" onclick={resumePlayback} class="glass-btn-tonal self-start rounded-full px-3 py-1 text-[12px] cursor-pointer">
-            продолжить с <span class="font-mono-tabular">{formatTimestamp(savedPosition)}</span>
-          </button>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button type="button" onclick={resumePlayback} disabled={forgettingPosition} class="glass-btn-tonal rounded-full px-3 py-1 text-[12px] cursor-pointer disabled:opacity-40">
+              продолжить с <span class="font-mono-tabular">{formatTimestamp(savedPosition)}</span>
+            </button>
+            <button type="button" onclick={forgetSavedPosition} disabled={forgettingPosition} class="glass-chip rounded-full px-3 py-1 text-[12px] text-[#9AA0A6] cursor-pointer disabled:opacity-40">
+              забыть позицию
+            </button>
+          </div>
         {/if}
         {#if referenceOrigin}
           <button

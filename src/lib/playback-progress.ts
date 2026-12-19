@@ -21,8 +21,22 @@ async function flushProgress(projectId: string, entry: PendingProgress): Promise
       }
     }
   } finally {
-    pending.delete(projectId);
+    if (pending.get(projectId) === entry) pending.delete(projectId);
   }
+}
+
+export function forgetPlaybackProgress(projectId: string): Promise<void> {
+  const prior = pending.get(projectId);
+  // Discard any unstarted samples from before the explicit clear, not later playback.
+  if (prior) prior.next = null;
+  const entry: PendingProgress = { next: null, settled: Promise.resolve() };
+  pending.set(projectId, entry);
+  const clear = (async () => {
+    await prior?.settled;
+    await savePlaybackPosition(projectId, 0);
+  })();
+  entry.settled = clear.catch(() => undefined).then(() => flushProgress(projectId, entry));
+  return clear;
 }
 
 export function recordPlaybackProgress(projectId: string, positionMs: number): void {
