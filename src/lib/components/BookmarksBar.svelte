@@ -1,15 +1,21 @@
 <script module lang="ts">
+  import type { ProjectBookmark } from "../types";
   // A remounted project waits for its previous write before reading SQLite again.
-  const pendingWrites = new Map<string, Promise<number[]>>();
+  const pendingWrites = new Map<string, Promise<ProjectBookmark[]>>();
 </script>
 
 <script lang="ts">
-  import { listProjectBookmarks, setProjectBookmark } from "../api";
+  import { tick } from "svelte";
+  import { labelProjectBookmark, listProjectBookmarks, setProjectBookmark } from "../api";
   import { formatTimestamp } from "../format";
   import { appStore } from "../state.svelte";
 
   let { projectId }: { projectId: string } = $props();
-  let positions = $state.raw<number[]>([]);
+  let bookmarks = $state.raw<ProjectBookmark[]>([]);
+  let editingPosition = $state<number | null>(null);
+  let labelDraft = $state("");
+  let labelInput = $state<HTMLInputElement | null>(null);
+  let labelTooLong = $derived([...labelDraft.trim()].length > 80);
   let loading = $state(true);
   let saving = $state(false);
   let error = $state("");
@@ -19,7 +25,7 @@
     const current = appStore.currentTimeMs;
     let previous: number | null = null;
     let next: number | null = null;
-    for (const position of positions) {
+    for (const { positionMs: position } of bookmarks) {
       if (position < current) previous = position;
       else if (position > current) {
         next = position;
@@ -39,8 +45,8 @@
     try {
       await pendingWrites.get(id)?.catch(() => undefined);
       if (!isCurrent(id)) return;
-      const bookmarks = await listProjectBookmarks(id);
-      if (isCurrent(id)) positions = bookmarks;
+      const loaded = await listProjectBookmarks(id);
+      if (isCurrent(id)) bookmarks = loaded;
     } catch {
       if (isCurrent(id)) error = "не удалось загрузить закладки";
     } finally {
@@ -54,22 +60,50 @@
     return () => { mounted = false; };
   });
 
-  async function setBookmark(positionMs: number, bookmarked: boolean) {
+  async function writeBookmarks(update: (id: string) => Promise<ProjectBookmark[]>): Promise<boolean> {
     const id = projectId;
-    if (loading || saving || !isCurrent(id)) return;
+    if (loading || saving || !isCurrent(id)) return false;
     saving = true;
     error = "";
-    const write = setProjectBookmark(id, positionMs, bookmarked);
+    const write = update(id);
     pendingWrites.set(id, write);
     try {
-      const bookmarks = await write;
-      if (isCurrent(id)) positions = bookmarks;
+      const saved = await write;
+      if (!isCurrent(id)) return false;
+      bookmarks = saved;
+      if (!saved.some((bookmark) => bookmark.positionMs === editingPosition)) editingPosition = null;
+      return true;
     } catch {
       if (isCurrent(id)) error = "не удалось обновить закладки";
+      return false;
     } finally {
       if (pendingWrites.get(id) === write) pendingWrites.delete(id);
       if (isCurrent(id)) saving = false;
     }
+  }
+
+  function setBookmark(positionMs: number, bookmarked: boolean) {
+    return writeBookmarks((id) => setProjectBookmark(id, positionMs, bookmarked));
+  }
+
+  async function editLabel(bookmark: ProjectBookmark) {
+    if (loading || saving || !isCurrent(projectId)) return;
+    editingPosition = bookmark.positionMs;
+    labelDraft = bookmark.label ?? "";
+    await tick();
+    if (editingPosition === bookmark.positionMs) {
+      labelInput?.focus();
+      labelInput?.select();
+    }
+  }
+
+  async function saveLabel(event: SubmitEvent) {
+    event.preventDefault();
+    const position = editingPosition;
+    if (position === null || labelTooLong) return;
+    const label = labelDraft.trim();
+    const saved = await writeBookmarks((id) => labelProjectBookmark(id, position, label));
+    if (saved && editingPosition === position) editingPosition = null;
   }
 
   function addCurrentBookmark() {
@@ -93,7 +127,7 @@
   <div class="flex flex-wrap items-center justify-between gap-2">
     <div class="flex items-center gap-1.5">
       <h3 class="text-[12px] text-[#9AA0A6]">закладки</h3>
-      {#if positions.length > 0}
+      {#if bookmarks.length > 0}
         <div class="flex items-center gap-0.5">
           <button
             type="button"
@@ -133,17 +167,60 @@
       >обновить</button>
     </div>
   {/if}
-  {#if positions.length > 0}
+  {#if editingPosition !== null}
+    <form onsubmit={saveLabel} class="mt-2 flex flex-wrap items-center gap-1.5">
+      <input
+        type="text"
+        bind:this={labelInput}
+        bind:value={labelDraft}
+        onkeydown={(event) => {
+          if (event.key === "Escape" && !event.isComposing) {
+            event.stopPropagation();
+            editingPosition = null;
+          }
+        }}
+        aria-label="подпись закладки"
+        aria-invalid={labelTooLong}
+        placeholder="например, решение"
+        maxlength="160"
+        disabled={saving}
+        class="glass-input flex-1 min-w-32 rounded-full px-3 py-1 text-[12px]"
+      />
+      <button type="submit" disabled={saving || labelTooLong} class="glass-btn-tonal rounded-full px-3 py-1 text-[12px] disabled:opacity-40">
+        сохранить
+      </button>
+      <button type="button" onclick={() => (editingPosition = null)} class="px-2 py-1 text-[12px] text-[#9AA0A6]">
+        отменить
+      </button>
+      {#if labelTooLong}
+        <p role="status" class="basis-full text-[11px] text-[#F28B82]">не больше 80 символов</p>
+      {/if}
+    </form>
+  {/if}
+  {#if bookmarks.length > 0}
     <ul class="mt-2 flex max-h-20 flex-wrap gap-1.5 overflow-y-auto" aria-label="таймкоды закладок">
-      {#each positions as position (position)}
+      {#each bookmarks as bookmark (bookmark.positionMs)}
+        {@const position = bookmark.positionMs}
         {@const label = formatPosition(position)}
         <li class="flex items-center rounded-full border border-white/[0.10] bg-white/[0.045]">
           <button
             type="button"
             onclick={() => seekToBookmark(position)}
-            aria-label={`перейти к ${label}`}
-            class="rounded-full px-2.5 py-1 font-mono-tabular text-[11px] text-[#A8C7FA] hover:bg-white/[0.08] cursor-pointer"
-          >{label}</button>
+            aria-label={bookmark.label ? `перейти к ${label}: ${bookmark.label}` : `перейти к ${label}`}
+            title={bookmark.label ?? undefined}
+            class="flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] text-[#A8C7FA] hover:bg-white/[0.08] cursor-pointer"
+          >
+            <span class="font-mono-tabular">{label}</span>
+            {#if bookmark.label}<span class="max-w-32 truncate text-[#E8EAED]">{bookmark.label}</span>{/if}
+          </button>
+          <button
+            type="button"
+            onclick={() => editLabel(bookmark)}
+            disabled={loading || saving}
+            title="изменить подпись закладки"
+            aria-label={`изменить подпись закладки ${label}`}
+            class="rounded-full px-1.5 py-1 text-[12px] text-[#9AA0A6] hover:text-[#A8C7FA] cursor-pointer disabled:opacity-50"
+          >✎</button>
           <button
             type="button"
             onclick={() => setBookmark(position, false)}

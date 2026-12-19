@@ -15,6 +15,7 @@ import type {
   HardwareSummary,
   MultiPassEvent,
   MultipassBundleInfo,
+  ProjectBookmark,
   ProjectDetail,
   ProjectSummary,
   ProjectSummaryRecord,
@@ -93,16 +94,24 @@ export async function setProjectPin(projectId: string, pinned: boolean): Promise
   return invoke<void>("set_project_pin", { projectId, pinned });
 }
 
-export async function listProjectBookmarks(projectId: string): Promise<number[]> {
-  return invoke<number[]>("list_project_bookmarks", { projectId });
+export async function listProjectBookmarks(projectId: string): Promise<ProjectBookmark[]> {
+  return invoke<ProjectBookmark[]>("list_project_bookmarks", { projectId });
 }
 
 export async function setProjectBookmark(
   projectId: string,
   positionMs: number,
   bookmarked: boolean,
-): Promise<number[]> {
-  return invoke<number[]>("set_project_bookmark", { projectId, positionMs, bookmarked });
+): Promise<ProjectBookmark[]> {
+  return invoke<ProjectBookmark[]>("set_project_bookmark", { projectId, positionMs, bookmarked });
+}
+
+export async function labelProjectBookmark(
+  projectId: string,
+  positionMs: number,
+  label: string,
+): Promise<ProjectBookmark[]> {
+  return invoke<ProjectBookmark[]>("label_project_bookmark", { projectId, positionMs, label });
 }
 
 export async function renameSpeaker(

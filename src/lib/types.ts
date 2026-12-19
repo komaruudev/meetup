@@ -153,6 +153,11 @@ export interface SpeakerMeta {
   colorIndex: number;
 }
 
+export interface ProjectBookmark {
+  positionMs: number;
+  label: string | null;
+}
+
 export interface ProjectSummary {
   id: string;
   title: string;

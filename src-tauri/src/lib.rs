@@ -108,6 +108,7 @@ pub fn run() {
             commands::set_project_pin,
             commands::list_project_bookmarks,
             commands::set_project_bookmark,
+            commands::label_project_bookmark,
             commands::rename_speaker,
             commands::search_transcripts,
             commands::list_vocab_profiles,

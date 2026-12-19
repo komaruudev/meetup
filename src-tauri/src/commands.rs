@@ -29,7 +29,9 @@ use crate::media::{self, FfmpegStatus};
 use crate::models::downloader::{self, DownloadEvent};
 use crate::models::gguf::ModelRole;
 use crate::models::{self, CatalogModel, ScannedModel};
-use crate::storage::{AppSettings, ProjectDetail, ProjectSummary, SearchHit, Storage};
+use crate::storage::{
+    AppSettings, ProjectBookmark, ProjectDetail, ProjectSummary, SearchHit, Storage,
+};
 use crate::vocabulary::{self, VocabEntry, VocabProfile};
 
 /// Active cancellation handles for an in-flight transcription pipeline.
@@ -369,7 +371,7 @@ pub async fn set_project_pin(
 pub async fn list_project_bookmarks(
     state: State<'_, AppState>,
     project_id: String,
-) -> CmdResult<Vec<i64>> {
+) -> CmdResult<Vec<ProjectBookmark>> {
     let storage = state.storage.clone();
     tokio::task::spawn_blocking(move || storage.list_project_bookmarks(&project_id))
         .await
@@ -383,10 +385,26 @@ pub async fn set_project_bookmark(
     project_id: String,
     position_ms: i64,
     bookmarked: bool,
-) -> CmdResult<Vec<i64>> {
+) -> CmdResult<Vec<ProjectBookmark>> {
     let storage = state.storage.clone();
     tokio::task::spawn_blocking(move || {
         storage.set_project_bookmark(&project_id, position_ms, bookmarked)
+    })
+    .await
+    .map_err(|e| CommandError::new("runtime", e.to_string()))?
+    .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn label_project_bookmark(
+    state: State<'_, AppState>,
+    project_id: String,
+    position_ms: i64,
+    label: String,
+) -> CmdResult<Vec<ProjectBookmark>> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || {
+        storage.label_project_bookmark(&project_id, position_ms, &label)
     })
     .await
     .map_err(|e| CommandError::new("runtime", e.to_string()))?

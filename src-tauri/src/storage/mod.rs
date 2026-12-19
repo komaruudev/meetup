@@ -140,6 +140,14 @@ pub struct Storage {
     default_models_dir: PathBuf,
 }
 
+/// A saved position and optional short label within a recording.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectBookmark {
+    pub position_ms: i64,
+    pub label: Option<String>,
+}
+
 impl Storage {
     /// Open or initialize the SQLite database at `db_path` and apply migrations.
     ///
@@ -198,6 +206,15 @@ impl Storage {
                 position_ms INTEGER NOT NULL CHECK (position_ms >= 0),
                 PRIMARY KEY (project_id, position_ms),
                 FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS project_bookmark_labels (
+                project_id TEXT NOT NULL,
+                position_ms INTEGER NOT NULL,
+                label TEXT NOT NULL,
+                PRIMARY KEY (project_id, position_ms),
+                FOREIGN KEY (project_id, position_ms)
+                    REFERENCES project_bookmarks(project_id, position_ms) ON DELETE CASCADE
             );
 
             CREATE TABLE IF NOT EXISTS speakers (
@@ -770,11 +787,22 @@ impl Storage {
         Ok(())
     }
 
-    fn read_project_bookmarks(conn: &Connection, project_id: &str) -> AppResult<Vec<i64>> {
+    fn read_project_bookmarks(
+        conn: &Connection,
+        project_id: &str,
+    ) -> AppResult<Vec<ProjectBookmark>> {
         let mut statement = conn.prepare(
-            "SELECT position_ms FROM project_bookmarks WHERE project_id = ?1 ORDER BY position_ms",
+            "SELECT b.position_ms, l.label FROM project_bookmarks b
+             LEFT JOIN project_bookmark_labels l
+                 ON l.project_id = b.project_id AND l.position_ms = b.position_ms
+             WHERE b.project_id = ?1 ORDER BY b.position_ms",
         )?;
-        let rows = statement.query_map(params![project_id], |row| row.get(0))?;
+        let rows = statement.query_map(params![project_id], |row| {
+            Ok(ProjectBookmark {
+                position_ms: row.get(0)?,
+                label: row.get(1)?,
+            })
+        })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
@@ -782,7 +810,7 @@ impl Storage {
     ///
     /// # Errors
     /// Returns an error if the database cannot read the positions.
-    pub fn list_project_bookmarks(&self, project_id: &str) -> AppResult<Vec<i64>> {
+    pub fn list_project_bookmarks(&self, project_id: &str) -> AppResult<Vec<ProjectBookmark>> {
         Self::read_project_bookmarks(&self.connect()?, project_id)
     }
 
@@ -795,7 +823,7 @@ impl Storage {
         project_id: &str,
         position_ms: i64,
         bookmarked: bool,
-    ) -> AppResult<Vec<i64>> {
+    ) -> AppResult<Vec<ProjectBookmark>> {
         if position_ms < 0 {
             return Err(MeetupError::InvalidInput(
                 "таймкод закладки не может быть отрицательным".to_string(),
@@ -814,6 +842,51 @@ impl Storage {
             transaction.execute(
                 "DELETE FROM project_bookmarks WHERE project_id = ?1 AND position_ms = ?2",
                 params![project_id, position_ms],
+            )?;
+        }
+        let bookmarks = Self::read_project_bookmarks(&transaction, project_id)?;
+        transaction.commit()?;
+        Ok(bookmarks)
+    }
+
+    /// Set or clear the short label for an existing bookmark.
+    ///
+    /// # Errors
+    /// Returns an error if the bookmark is missing, the label is too long, or SQLite fails.
+    pub fn label_project_bookmark(
+        &self,
+        project_id: &str,
+        position_ms: i64,
+        label: &str,
+    ) -> AppResult<Vec<ProjectBookmark>> {
+        let label = label.trim();
+        if label.chars().nth(80).is_some() {
+            return Err(MeetupError::InvalidInput(
+                "подпись должна быть не длиннее 80 символов".to_string(),
+            ));
+        }
+        let mut conn = self.connect()?;
+        let transaction = conn.transaction()?;
+        let exists: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM project_bookmarks
+             WHERE project_id = ?1 AND position_ms = ?2)",
+            params![project_id, position_ms],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(MeetupError::InvalidInput("закладка не найдена".to_string()));
+        }
+        if label.is_empty() {
+            transaction.execute(
+                "DELETE FROM project_bookmark_labels WHERE project_id = ?1 AND position_ms = ?2",
+                params![project_id, position_ms],
+            )?;
+        } else {
+            transaction.execute(
+                "INSERT INTO project_bookmark_labels (project_id, position_ms, label)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT (project_id, position_ms) DO UPDATE SET label = excluded.label",
+                params![project_id, position_ms, label],
             )?;
         }
         let bookmarks = Self::read_project_bookmarks(&transaction, project_id)?;
@@ -1216,6 +1289,77 @@ mod tests {
         Ok(())
     }
 
+    fn bookmark(position_ms: i64, label: Option<&str>) -> ProjectBookmark {
+        ProjectBookmark {
+            position_ms,
+            label: label.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn bookmark_labels_preserve_legacy_positions_and_follow_bookmarks() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("meetup.db");
+        let models_dir = dir.path().join("models");
+        let storage = Storage::open(&db_path, &models_dir)?;
+        let first = storage.create_project("first", "first.mp4", 30_000, None, None, None)?;
+        let second = storage.create_project("second", "second.mp4", 30_000, None, None, None)?;
+        storage.set_project_bookmark(&first.id, 1500, true)?;
+        storage.set_project_bookmark(&second.id, 1500, true)?;
+        storage
+            .connect()?
+            .execute_batch("DROP TABLE project_bookmark_labels")?;
+
+        let reopened = Storage::open(&db_path, &models_dir)?;
+        assert_eq!(
+            reopened.list_project_bookmarks(&first.id)?,
+            [bookmark(1500, None)]
+        );
+        assert_eq!(
+            reopened.label_project_bookmark(&first.id, 1500, "  решение  ")?,
+            [bookmark(1500, Some("решение"))]
+        );
+        assert_eq!(
+            reopened.list_project_bookmarks(&second.id)?,
+            [bookmark(1500, None)]
+        );
+        assert!(reopened
+            .label_project_bookmark(&first.id, 0, "missing")
+            .is_err());
+        assert!(reopened
+            .label_project_bookmark(&first.id, 1500, &"а".repeat(81))
+            .is_err());
+
+        let reopened = Storage::open(&db_path, &models_dir)?;
+        assert_eq!(
+            reopened.list_project_bookmarks(&first.id)?,
+            [bookmark(1500, Some("решение"))]
+        );
+        assert_eq!(
+            reopened.label_project_bookmark(&first.id, 1500, "вопрос")?,
+            [bookmark(1500, Some("вопрос"))]
+        );
+        assert_eq!(
+            reopened.label_project_bookmark(&first.id, 1500, " ")?,
+            [bookmark(1500, None)]
+        );
+        reopened.label_project_bookmark(&first.id, 1500, "сохранить")?;
+        reopened.set_project_bookmark(&first.id, 1500, false)?;
+        assert_eq!(
+            reopened.set_project_bookmark(&first.id, 1500, true)?,
+            [bookmark(1500, None)]
+        );
+        reopened.label_project_bookmark(&first.id, 1500, "удаляемая подпись")?;
+        reopened.delete_project(&first.id)?;
+        let remaining: i64 = reopened.connect()?.query_row(
+            "SELECT count(*) FROM project_bookmark_labels WHERE project_id = ?1",
+            params![first.id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(remaining, 0);
+        Ok(())
+    }
+
     #[test]
     fn project_bookmarks_persist_and_follow_project_lifecycle() -> AppResult<()> {
         let dir = tempfile::tempdir()?;
@@ -1225,22 +1369,25 @@ mod tests {
         let first = storage.create_project("first", "first.mp4", 30_000, None, None, None)?;
         let second = storage.create_project("second", "second.mp4", 30_000, None, None, None)?;
 
-        assert_eq!(storage.list_project_bookmarks(&first.id)?, [] as [i64; 0]);
+        assert_eq!(
+            storage.list_project_bookmarks(&first.id)?,
+            [] as [ProjectBookmark; 0]
+        );
         assert_eq!(
             storage.set_project_bookmark(&first.id, 12_345, true)?,
-            [12_345]
+            [bookmark(12_345, None)]
         );
         assert_eq!(
             storage.set_project_bookmark(&first.id, 1_000, true)?,
-            [1_000, 12_345]
+            [bookmark(1_000, None), bookmark(12_345, None)]
         );
         assert_eq!(
             storage.set_project_bookmark(&first.id, 12_345, true)?,
-            [1_000, 12_345]
+            [bookmark(1_000, None), bookmark(12_345, None)]
         );
         assert_eq!(
             storage.set_project_bookmark(&second.id, 12_345, true)?,
-            [12_345]
+            [bookmark(12_345, None)]
         );
         assert!(matches!(
             storage.set_project_bookmark(&first.id, -1, true),
@@ -1249,14 +1396,23 @@ mod tests {
         assert!(storage.set_project_bookmark("missing", 0, true).is_err());
 
         let reopened = Storage::open(&db_path, &models_dir)?;
-        assert_eq!(reopened.list_project_bookmarks(&first.id)?, [1_000, 12_345]);
+        assert_eq!(
+            reopened.list_project_bookmarks(&first.id)?,
+            [bookmark(1_000, None), bookmark(12_345, None)]
+        );
         assert_eq!(
             reopened.set_project_bookmark(&first.id, 1_000, false)?,
-            [12_345]
+            [bookmark(12_345, None)]
         );
         reopened.delete_project(&first.id)?;
-        assert_eq!(reopened.list_project_bookmarks(&first.id)?, [] as [i64; 0]);
-        assert_eq!(reopened.list_project_bookmarks(&second.id)?, [12_345]);
+        assert_eq!(
+            reopened.list_project_bookmarks(&first.id)?,
+            [] as [ProjectBookmark; 0]
+        );
+        assert_eq!(
+            reopened.list_project_bookmarks(&second.id)?,
+            [bookmark(12_345, None)]
+        );
         Ok(())
     }
 
