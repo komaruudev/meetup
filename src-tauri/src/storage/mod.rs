@@ -617,7 +617,22 @@ impl Storage {
     /// # Errors
     /// Returns an error if the database query or JSON parsing fails.
     pub fn get_project(&self, project_id: &str) -> AppResult<Option<ProjectDetail>> {
-        let conn = self.connect()?;
+        self.read_snapshot(|conn| Self::read_project_detail(conn, project_id))
+    }
+
+    fn read_snapshot<T>(&self, read: impl FnOnce(&Connection) -> AppResult<T>) -> AppResult<T> {
+        let mut connection = self.connect()?;
+        // A deferred transaction retains the first read snapshot without taking a write lock.
+        let transaction = connection.transaction()?;
+        let result = read(&transaction)?;
+        transaction.commit()?;
+        Ok(result)
+    }
+
+    fn read_project_detail(
+        conn: &Connection,
+        project_id: &str,
+    ) -> AppResult<Option<ProjectDetail>> {
         let summary = conn
             .query_row(
                 "SELECT p.id, p.title, p.media_path, p.duration_ms, p.language, p.model_name,
@@ -701,8 +716,8 @@ impl Storage {
             });
         }
 
-        let passes = Self::query_transcript_passes(&conn, project_id)?;
-        let ai_summary = Self::query_project_summary(&conn, project_id)?;
+        let passes = Self::query_transcript_passes(conn, project_id)?;
+        let ai_summary = Self::query_project_summary(conn, project_id)?;
 
         Ok(Some(ProjectDetail {
             summary,
@@ -1493,6 +1508,55 @@ fn sanitize_fts_query(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_reads_keep_one_snapshot_across_a_second_connection_commit() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+        let storage = Storage::open(dir.path().join("test.db"), dir.path().join("models"))?;
+        let project = storage.create_project("test", "test.mp4", 1000, None, None, None)?;
+        let segment = DialogueSegment {
+            id: "new".to_string(),
+            speaker_id: 1,
+            start_ms: 0,
+            end_ms: 1000,
+            text: "new transcript".to_string(),
+            words: Vec::new(),
+        };
+        storage.read_snapshot(|reader| {
+            let count: i64 = reader.query_row(
+                "SELECT COUNT(*) FROM segments WHERE project_id = ?1",
+                params![project.id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(count, 0);
+            storage.save_project_segments(&project.id, std::slice::from_ref(&segment))?;
+            storage.save_project_summary(&ProjectSummaryRecord {
+                project_id: project.id.clone(),
+                model_name: "fixture".to_string(),
+                preset: "meetup_standard".to_string(),
+                include_extra_passes: false,
+                custom_instructions: None,
+                content_md: "saved summary".to_string(),
+                created_at: 1,
+                updated_at: 1,
+            })?;
+            let snapshot = Storage::read_project_detail(reader, &project.id)?
+                .ok_or_else(|| MeetupError::InvalidInput("project should exist".to_string()))?;
+            assert_eq!(snapshot.summary.segment_count, 0);
+            assert!(!snapshot.summary.has_ai_summary);
+            assert!(snapshot.ai_summary.is_none());
+            assert!(matches!(snapshot.segments.as_slice(), []));
+            Ok(())
+        })?;
+        let fresh = storage
+            .get_project(&project.id)?
+            .ok_or_else(|| MeetupError::InvalidInput("project should exist".to_string()))?;
+        assert_eq!(fresh.summary.segment_count, 1);
+        assert_eq!(fresh.segments, [segment]);
+        assert!(fresh.summary.has_ai_summary);
+        assert!(fresh.ai_summary.is_some());
+        Ok(())
+    }
 
     #[test]
     fn relinking_media_keeps_project_data_and_checks_the_old_path() -> AppResult<()> {
