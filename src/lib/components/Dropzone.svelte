@@ -105,7 +105,7 @@
       </div>
 
       <h1 class="font-display text-[21px] font-medium tracking-[-0.02em] text-[#E8EAED]">
-        {isDragHovering ? "отпустите файл для запуска" : "перетащите видео митапа сюда"}
+        {isDragHovering ? "один файл запускается, несколько добавляются в список" : "перетащите аудио или видео сюда"}
       </h1>
 
       <p class="mt-2 text-[13px] text-[#9AA0A6] max-w-[46ch] leading-relaxed">

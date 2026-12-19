@@ -15,6 +15,29 @@
 
   let isDragHovering = $state(false);
 
+  function handleDroppedRecordings(paths: string[]) {
+    const supported = paths.filter(isSupportedMediaPath);
+    if (supported.length === 0) {
+      if (paths.length > 0) appStore.showToast("формат файла не поддерживается", "error");
+      return;
+    }
+    if (paths.length > 1) {
+      const added = appStore.stageRecordings(supported, navigator.userAgent.includes("Windows"));
+      if (added > 0) {
+        const where = appStore.activeProject ? ", список на начальном экране" : "";
+        appStore.showToast(`добавлено файлов: ${added}${where}`, "info");
+      } else {
+        appStore.showToast("эти файлы уже в списке", "info");
+      }
+      return;
+    }
+    if (appStore.pipeline.active) {
+      appStore.showToast("сначала завершите текущую обработку", "info");
+      return;
+    }
+    void appStore.startMediaTranscription(supported[0]);
+  }
+
   onMount(() => {
     void appStore.init();
 
@@ -27,12 +50,7 @@
           isDragHovering = false;
         } else if (event.payload.type === "drop") {
           isDragHovering = false;
-          const file = event.payload.paths.find((p) => isSupportedMediaPath(p));
-          if (file) {
-            void appStore.startMediaTranscription(file);
-          } else if (event.payload.paths.length > 0) {
-            appStore.showToast("формат файла не поддерживается", "error");
-          }
+          handleDroppedRecordings(event.payload.paths);
         }
       })
       .then((fn) => {
@@ -72,7 +90,7 @@
         class="pointer-events-none fixed inset-4 top-14 z-30 rounded-[24px] border-2 border-dashed border-[#A8C7FA]/55 bg-[#090D14]/75 flex items-center justify-center"
       >
         <span class="font-display text-[17px] text-[#A8C7FA]">
-          отпустите файл для новой расшифровки
+          один файл запускается, несколько добавляются в список
         </span>
       </div>
     {/if}

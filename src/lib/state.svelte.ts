@@ -497,7 +497,7 @@ export class MeetupStore {
     }
   }
 
-  stageRecordings(paths: readonly string[], windows: boolean): void {
+  stageRecordings(paths: readonly string[], windows: boolean): number {
     const key = (path: string) => windows ? path.replace(/\\/g, "/").toLowerCase() : path;
     const seen = new Set(this.stagedRecordings.map(({ path }) => key(path)));
     const added: StagedRecording[] = [];
@@ -509,6 +509,7 @@ export class MeetupStore {
       seen.add(key(path));
     }
     if (added.length > 0) this.stagedRecordings = [...this.stagedRecordings, ...added];
+    return added.length;
   }
 
   removeStagedRecording(recording: StagedRecording): void {
