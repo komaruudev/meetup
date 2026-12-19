@@ -1,14 +1,17 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { formatTimestamp, pluralizePasses, speakerTheme } from "../format";
   import { estimateSpeakerCoverage } from "../speaker-coverage";
   import { appStore } from "../state.svelte";
+  import {
+    ESTIMATED_TRANSCRIPT_ROW_HEIGHT,
+    getTranscriptWindow,
+    TRANSCRIPT_VIRTUALIZATION_THRESHOLD,
+  } from "../transcript-window";
   import type { DialogueSegment } from "../types";
   import BookmarksBar from "./BookmarksBar.svelte";
   import ExportMenu from "./ExportMenu.svelte";
   import SummaryPane from "./SummaryPane.svelte";
-
-  const ESTIMATED_ROW_HEIGHT = 114;
-  const OVERSCAN = 8;
 
   let scrollEl = $state<HTMLDivElement | null>(null);
   let scrollTop = $state(0);
@@ -78,30 +81,26 @@
   });
 
   // Virtualized window indices (active when > 60 segments for effortless 60fps on long meetups)
-  let useVirtualization = $derived(filteredSegments.length > 60);
-
-  let startIndex = $derived(
-    useVirtualization
-      ? Math.max(0, Math.floor(scrollTop / ESTIMATED_ROW_HEIGHT) - OVERSCAN)
-      : 0,
+  let useVirtualization = $derived(filteredSegments.length > TRANSCRIPT_VIRTUALIZATION_THRESHOLD);
+  let transcriptWindow = $derived(getTranscriptWindow(filteredSegments.length, scrollTop, viewportHeight));
+  let visibleSegments = $derived(
+    filteredSegments.slice(transcriptWindow.startIndex, transcriptWindow.endIndex),
   );
 
-  let endIndex = $derived(
-    useVirtualization
-      ? Math.min(
-          filteredSegments.length,
-          Math.ceil((scrollTop + viewportHeight) / ESTIMATED_ROW_HEIGHT) + OVERSCAN,
-        )
-      : filteredSegments.length,
-  );
+  let previousSegmentCount = 0;
+  $effect.pre(() => {
+    const count = filteredSegments.length;
+    const shrank = count < previousSegmentCount && previousSegmentCount > TRANSCRIPT_VIRTUALIZATION_THRESHOLD;
+    previousSegmentCount = count;
+    if (!shrank) return;
 
-  let visibleSegments = $derived(filteredSegments.slice(startIndex, endIndex));
-  let topSpacerPx = $derived(useVirtualization ? startIndex * ESTIMATED_ROW_HEIGHT : 0);
-  let bottomSpacerPx = $derived(
-    useVirtualization
-      ? Math.max(0, (filteredSegments.length - endIndex) * ESTIMATED_ROW_HEIGHT)
-      : 0,
-  );
+    untrack(() => {
+      const { offset } = getTranscriptWindow(count, scrollTop, viewportHeight);
+      if (offset >= scrollTop) return;
+      scrollTop = offset;
+      if (scrollEl) scrollEl.scrollTop = offset;
+    });
+  });
 
   // Gentle auto-scroll to active segment during playback
   let lastAutoScrolledIdx = -1;
@@ -132,7 +131,7 @@
       el.scrollIntoView({ behavior: "smooth", block: "nearest" });
     } else if (useVirtualization) {
       scrollEl.scrollTo({
-        top: Math.max(0, activeIndex * ESTIMATED_ROW_HEIGHT - viewportHeight / 3),
+        top: Math.max(0, activeIndex * ESTIMATED_TRANSCRIPT_ROW_HEIGHT - viewportHeight / 3),
         behavior: "smooth",
       });
     }
@@ -527,11 +526,11 @@
         </div>
       {:else}
         <div
-          style="padding-top: {topSpacerPx}px; padding-bottom: {bottomSpacerPx}px;"
+          style="padding-top: {transcriptWindow.topSpacerPx}px; padding-bottom: {transcriptWindow.bottomSpacerPx}px;"
           class="flex flex-col gap-2"
         >
           {#each visibleSegments as seg, offset (seg.id)}
-            {@const globalIdx = startIndex + offset}
+            {@const globalIdx = transcriptWindow.startIndex + offset}
             {@const isActive = globalIdx === activeIndex}
             {@const theme = speakerTheme(seg.speakerId)}
             <article
