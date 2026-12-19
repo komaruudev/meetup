@@ -340,7 +340,22 @@ pub fn export_summary_text(title: &str, content_md: &str, format: SummaryExportF
         SummaryExportFormat::Txt => {
             let mut out = String::with_capacity(content_md.len() + title.len() + 32);
             let _ = writeln!(out, "{title} — резюме встречи\n");
+            let mut fence_width = None;
             for raw_line in content_md.lines() {
+                let marker = raw_line.trim_start();
+                let backticks = marker.bytes().take_while(|byte| *byte == b'`').count();
+                if let Some(width) = fence_width {
+                    if backticks >= width && marker[backticks..].trim().is_empty() {
+                        fence_width = None;
+                    } else {
+                        let _ = writeln!(out, "{raw_line}");
+                    }
+                    continue;
+                }
+                if backticks >= 3 {
+                    fence_width = Some(backticks);
+                    continue;
+                }
                 let line = raw_line.trim_end();
                 if let Some(heading) = line.strip_prefix("### ") {
                     let _ = writeln!(out, "{}:", strip_inline_md(heading));
@@ -566,6 +581,21 @@ mod tests {
         let json = export_project(&detail, ExportFormat::Json)?;
         assert!(json.contains("Kubernetes"));
         Ok(())
+    }
+
+    #[test]
+    fn plain_text_summary_keeps_fenced_code_unchanged() {
+        let markdown = "## решение\r\n\r\n````sh\r\n## preserve lower\r\nprintf '%s' '`a` ** b'\r\n  indented  \r\n```\r\n````\r\n\r\n## итог";
+        let txt = export_summary_text("test", markdown, SummaryExportFormat::Txt);
+        assert!(txt.contains("\nРЕШЕНИЕ\n"));
+        assert!(txt.contains("## preserve lower\nprintf '%s' '`a` ** b'\n  indented  \n```\n"));
+        assert!(txt.ends_with("ИТОГ\n"));
+        assert!(!txt.contains("````"));
+        assert!(
+            export_summary_text("test", "```\n## literal `code`", SummaryExportFormat::Txt)
+                .ends_with("## literal `code`\n")
+        );
+        assert!(export_summary_text("test", markdown, SummaryExportFormat::Md).contains("````sh"));
     }
 
     #[test]
