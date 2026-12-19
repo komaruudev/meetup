@@ -14,6 +14,7 @@ import type {
   PipelineStatus,
   ProjectDetail,
   ProjectSummary,
+  ProjectSummaryRecord,
   RightPaneView,
   ScannedModel,
   SettingsTab,
@@ -33,6 +34,8 @@ type TranscriptionRun = {
   succeeded: boolean;
   listRefresh: number;
 };
+
+type SummaryRun = { projectId: string; terminal: boolean };
 
 const DEFAULT_AI_SETTINGS: AiSettings = {
   baseUrl: "http://127.0.0.1:11434/v1",
@@ -92,7 +95,7 @@ export class MeetupStore {
 
   // Active workspace project
   activeProject = $state<ProjectDetail | null>(null);
-  private pendingProjectOpen: { projectId: string } | null = null;
+  private pendingProjectOpen: { projectId: string; savedSummary: ProjectSummaryRecord | null } | null = null;
   private workspaceChoice = 0;
   private transcriptionRun: TranscriptionRun | null = null;
   rightPaneView = $state<RightPaneView>("transcript");
@@ -137,7 +140,8 @@ export class MeetupStore {
   summaryStreamingProjectId = $state<string | null>(null);
   summaryStreamText = $state("");
   summaryStreamModel = $state<string | null>(null);
-  summaryError = $state<string | null>(null);
+  summaryFailure = $state.raw<{ projectId: string; message: string } | null>(null);
+  private summaryRun: SummaryRun | null = null;
 
   // Modals / drawers
   settingsOpen = $state(false);
@@ -237,7 +241,6 @@ export class MeetupStore {
     this.seekRequestMs = null;
     this.clearSegmentLoop();
     this.searchQuery = "";
-    this.summaryError = null;
     this.lastBundlePath = null;
   }
 
@@ -275,7 +278,7 @@ export class MeetupStore {
 
   async openProject(projectId: string, jumpToMs?: number): Promise<void> {
     this.workspaceChoice += 1;
-    const request = { projectId };
+    const request: NonNullable<typeof this.pendingProjectOpen> = { projectId, savedSummary: null };
     this.pendingProjectOpen = request;
     try {
       const run = this.transcriptionRun;
@@ -290,6 +293,10 @@ export class MeetupStore {
         this.showToast("проект не найден", "error");
         return;
       }
+      if (request.savedSummary) {
+        detail.aiSummary = request.savedSummary;
+        detail.summary.hasAiSummary = true;
+      }
       this.clearSegmentLoop();
       this.activeProject = detail;
       this.rightPaneView = "transcript";
@@ -298,10 +305,6 @@ export class MeetupStore {
       this.searchQuery = "";
       this.projectsOpen = false;
       this.lastBundlePath = null;
-      this.summaryError = null;
-      if (this.summaryStreamingProjectId !== projectId) {
-        this.summaryStreamText = "";
-      }
       if (detail.passes.length > 0) {
         this.extraPassesEnabled = true;
         this.summaryIncludeExtraPasses = true;
@@ -868,9 +871,11 @@ export class MeetupStore {
       this.openSettings("ai");
       return;
     }
-    if (this.summaryStreaming) return;
+    if (this.summaryRun) return;
 
     const projectId = this.activeProject.summary.id;
+    const run: SummaryRun = { projectId, terminal: false };
+    this.summaryRun = run;
     const useExtraPasses =
       this.summaryIncludeExtraPasses && this.activeProject.passes.length > 0;
     const hint = this.summaryFocusHint.trim() || null;
@@ -880,7 +885,7 @@ export class MeetupStore {
     this.summaryStreamingProjectId = projectId;
     this.summaryStreamText = "";
     this.summaryStreamModel = this.aiSettings.modelName.trim();
-    this.summaryError = null;
+    this.summaryFailure = null;
 
     try {
       const record = await api.summarizeProject(
@@ -888,74 +893,82 @@ export class MeetupStore {
         useExtraPasses,
         this.summaryIncludeVocab,
         hint,
-        (ev) => this.handleSummaryEvent(ev),
+        (event) => this.handleSummaryEvent(run, event),
       );
-      if (this.activeProject && this.activeProject.summary.id === projectId) {
-        this.activeProject.aiSummary = record;
-        this.activeProject.summary.hasAiSummary = true;
+      if (this.summaryRun === run && !run.terminal && record.projectId === projectId) {
+        this.applySummaryResult(record);
       }
-      this.projects = this.projects.map((p) =>
-        p.id === projectId ? { ...p, hasAiSummary: true } : p,
-      );
     } catch (err) {
+      if (this.summaryRun !== run || run.terminal) return;
       const msg = api.extractErrorMessage(err);
       if (!msg.includes("остановлен") && !msg.includes("отменен")) {
-        this.summaryError = msg;
-        this.showToast(msg, "error");
+        this.summaryFailure = { projectId, message: msg };
+        if (this.activeProject?.summary.id === projectId) this.showToast(msg, "error");
       }
     } finally {
-      this.summaryStreaming = false;
-      this.summaryStreamingProjectId = null;
+      if (this.summaryRun === run) {
+        this.summaryRun = null;
+        this.summaryStreaming = false;
+        this.summaryStreamingProjectId = null;
+        this.summaryStreamText = "";
+        this.summaryStreamModel = "";
+      }
     }
   }
 
   async stopSummarization(): Promise<void> {
+    const run = this.summaryRun;
+    if (!run || run.terminal || this.activeProject?.summary.id !== run.projectId) return;
     try {
       await api.cancelSummarization();
-      this.showToast("останавливаем генерацию саммари", "info");
-    } catch (err) {
-      this.showToast(api.extractErrorMessage(err), "error");
+    } catch (error) {
+      if (this.summaryRun === run && !run.terminal && this.activeProject?.summary.id === run.projectId) {
+        this.showToast(api.extractErrorMessage(error), "error");
+      }
     }
   }
 
-  private handleSummaryEvent(ev: SummaryEvent): void {
+  private applySummaryResult(record: ProjectSummaryRecord): void {
+    const id = record.projectId;
+    if (this.pendingProjectOpen?.projectId === id) this.pendingProjectOpen.savedSummary = record;
+    if (this.activeProject?.summary.id === id) {
+      this.activeProject.aiSummary = record;
+      this.activeProject.summary.hasAiSummary = true;
+      this.showToast("саммари готово", "success");
+    }
+    this.projects = this.projects.map((project) =>
+      project.id === id ? { ...project, hasAiSummary: true } : project,
+    );
+  }
+
+  private handleSummaryEvent(run: SummaryRun, ev: SummaryEvent): void {
+    if (this.summaryRun !== run || run.terminal || ev.data.projectId !== run.projectId) return;
+
     switch (ev.event) {
       case "started":
-        this.summaryStreaming = true;
         this.summaryStreamModel = ev.data.modelName;
-        this.summaryError = null;
         break;
 
       case "delta":
-        if (this.summaryStreamingProjectId === ev.data.projectId) {
-          this.summaryStreamText += ev.data.chunk;
-        }
+        this.summaryStreamText += ev.data.chunk;
         break;
 
       case "completed":
-        this.summaryStreaming = false;
-        this.summaryStreamingProjectId = null;
-        if (this.activeProject && this.activeProject.summary.id === ev.data.projectId) {
-          this.activeProject.aiSummary = ev.data.summary;
-          this.activeProject.summary.hasAiSummary = true;
-        }
-        this.summaryStreamText = ev.data.summary.contentMd;
-        this.showToast("саммари готово", "success");
-        void api.listProjects().then((list) => {
-          this.projects = list;
-        });
+        if (ev.data.summary.projectId !== run.projectId) return;
+        run.terminal = true;
+        this.applySummaryResult(ev.data.summary);
         break;
 
       case "cancelled":
-        this.summaryStreaming = false;
-        this.summaryStreamingProjectId = null;
-        this.showToast("генерация саммари остановлена", "info");
+        run.terminal = true;
+        if (this.activeProject?.summary.id === run.projectId) {
+          this.showToast("создание саммари остановлено", "info");
+        }
         break;
 
       case "failed":
-        this.summaryStreaming = false;
-        this.summaryStreamingProjectId = null;
-        this.summaryError = ev.data.message;
+        run.terminal = true;
+        this.summaryFailure = { projectId: run.projectId, message: ev.data.message };
         break;
     }
   }

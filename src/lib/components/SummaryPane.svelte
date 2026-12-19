@@ -20,10 +20,13 @@
 
   let displayMarkdown = $derived.by(() => {
     if (isStreamingThisProject) return appStore.summaryStreamText;
-    return activeProject?.aiSummary?.contentMd ?? appStore.summaryStreamText;
+    return activeProject?.aiSummary?.contentMd ?? "";
   });
 
   let blocks = $derived(displayMarkdown ? parseMarkdownBlocks(displayMarkdown) : []);
+  let summaryError = $derived(
+    appStore.summaryFailure?.projectId === activeProject?.summary.id ? appStore.summaryFailure?.message : undefined,
+  );
   let savedMarkdown = $derived(isStreamingThisProject ? null : activeProject?.aiSummary?.contentMd ?? null);
   let outline = $derived(savedMarkdown ? getMarkdownHeadings(blocks) : []);
   let outlineSource = $derived(JSON.stringify([activeProject?.summary.id, savedMarkdown]));
@@ -333,7 +336,7 @@
 
   <!-- Streaming Markdown Summary Document Area (bottom padding prevents floating StatusPill overlap) -->
   <div bind:this={scrollEl} class="flex-1 overflow-y-auto px-6 pt-5 pb-28">
-    {#if appStore.summaryError}
+    {#if summaryError}
       <div class="mb-5 rounded-[18px] bg-[#F28B82]/[0.09] border border-[#F28B82]/28 px-4 py-3.5 flex flex-col gap-2.5">
         <div class="flex items-start gap-2.5">
           <svg
@@ -347,7 +350,7 @@
             <path d="M8 5v3.5M8 10.8h.01" stroke-linecap="round" />
           </svg>
           <p class="text-[13px] text-[#F28B82] leading-relaxed whitespace-normal break-words">
-            {appStore.summaryError}
+            {summaryError}
           </p>
         </div>
         <div class="flex items-center gap-2 pl-6">
