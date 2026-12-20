@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PassModelSelectors from "./PassModelSelectors.svelte";
   import { tick, untrack } from "svelte";
   import { formatTimestamp, formatTranscriptQuote, formatTranscriptQuotes, makeVocabularySuggestion, pluralizePasses, speakerTheme } from "../format";
   import { estimateSpeakerCoverage } from "../speaker-coverage";
@@ -553,6 +554,7 @@
               </button>
             </div>
 
+            <PassModelSelectors disabled={!canRunPasses} />
             <button
               type="button"
               disabled={!canRunPasses}

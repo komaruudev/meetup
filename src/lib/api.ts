@@ -246,12 +246,14 @@ export async function runAdditionalPasses(
   projectId: string,
   extraPasses: number,
   onEvent: (event: MultiPassEvent) => void,
+  modelIds?: (string | null)[],
 ): Promise<void> {
   const channel = new Channel<MultiPassEvent>();
   channel.onmessage = onEvent;
   return invoke<void>("run_additional_passes", {
     projectId,
     extraPasses,
+    modelIds: modelIds ?? null,
     channel,
   });
 }

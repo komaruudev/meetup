@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::AppResult;
+use crate::error::{AppResult, MeetupError};
 use crate::models::gguf::{parse_gguf_header, ModelRole};
 
 /// A `.gguf` model discovered inside the external models directory.
@@ -191,6 +191,53 @@ pub fn scan_models_dir(dir: impl AsRef<Path>) -> AppResult<Vec<ScannedModel>> {
     Ok(models)
 }
 
+/// A verified local ASR model for one additional pass.
+pub struct PassModel {
+    pub path: PathBuf,
+    pub file_name: String,
+}
+
+/// Resolve the whole requested chain against one trusted directory scan.
+///
+/// # Errors
+/// Returns an error before inference if any explicit model ID is stale or not an ASR model.
+pub fn resolve_pass_models(
+    models: &[ScannedModel],
+    preferred: Option<&str>,
+    ids: Option<&[Option<String>]>,
+    count: u8,
+) -> AppResult<Vec<PassModel>> {
+    if !(1..=crate::engine::MAX_EXTRA_PASSES).contains(&count)
+        || ids.is_some_and(|plan| plan.len() != usize::from(count))
+    {
+        return Err(MeetupError::InvalidInput(
+            "число моделей должно совпадать с числом дополнительных прогонов".into(),
+        ));
+    }
+    let asr = || models.iter().filter(|model| model.role == ModelRole::Asr);
+    let default = preferred
+        .and_then(|id| asr().find(|m| m.id == id || m.path == id || m.file_name == id))
+        .or_else(|| asr().next());
+    (0..usize::from(count))
+        .map(|index| {
+            let selected = ids
+                .and_then(|plan| plan.get(index))
+                .and_then(Option::as_deref)
+                .map_or(default, |id| asr().find(|m| m.id == id))
+                .ok_or_else(|| {
+                    MeetupError::Model(format!(
+                        "выбранная модель распознавания для прогона {} недоступна",
+                        index + 2
+                    ))
+                })?;
+            Ok(PassModel {
+                path: PathBuf::from(&selected.path),
+                file_name: selected.file_name.clone(),
+            })
+        })
+        .collect()
+}
+
 /// Find a model in `dir` matching a specific role (or exact filename if requested).
 #[must_use]
 pub fn find_model_by_role(
@@ -223,4 +270,50 @@ fn build_display_name(file_name: &str, header: &gguf::GgufHeaderInfo) -> String 
         .or_else(|| file_name.strip_suffix(".GGUF"))
         .unwrap_or(file_name);
     stem.to_string()
+}
+
+#[cfg(test)]
+mod pass_model_tests {
+    use super::*;
+    fn scanned(id: &str, role: ModelRole) -> ScannedModel {
+        ScannedModel {
+            id: id.into(),
+            role,
+            file_name: id.into(),
+            path: format!("models/{id}"),
+            size_bytes: 0,
+            architecture: String::new(),
+            variant: None,
+            quantization: String::new(),
+            tensor_count: 0,
+            display_name: id.into(),
+        }
+    }
+
+    #[test]
+    fn resolves_mixed_chain_in_order_and_rejects_stale_or_non_asr_ids(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let scanned = [
+            scanned("a.gguf", ModelRole::Asr),
+            scanned("b.gguf", ModelRole::Asr),
+            scanned("vad.gguf", ModelRole::Vad),
+        ];
+        let ids = [Some("a.gguf".into()), None, Some("a.gguf".into())];
+        let plan = resolve_pass_models(&scanned, Some("b.gguf"), Some(&ids), 3)?;
+        assert!(plan
+            .iter()
+            .map(|m| m.file_name.as_str())
+            .eq(["a.gguf", "b.gguf", "a.gguf"]));
+        let inherited = resolve_pass_models(&scanned, None, None, 2)?;
+        assert!(inherited
+            .iter()
+            .map(|m| m.file_name.as_str())
+            .eq(["a.gguf", "a.gguf"]));
+        for id in ["missing", "vad.gguf", "../a.gguf"] {
+            assert!(resolve_pass_models(&scanned, None, Some(&[Some(id.into())]), 1).is_err());
+        }
+        assert!(resolve_pass_models(&scanned, None, Some(&ids), 2).is_err());
+        assert!(resolve_pass_models(&scanned, None, None, 0).is_err());
+        Ok(())
+    }
 }

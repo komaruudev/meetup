@@ -349,7 +349,7 @@ export type MultiPassEvent =
     }
   | {
       event: "completed";
-      data: { projectId: string; totalPasses: number; bundlePath: string };
+      data: { projectId: string; totalPasses: number; bundlePath: string | null; warning?: string | null };
     }
   | {
       event: "cancelled";

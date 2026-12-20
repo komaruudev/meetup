@@ -21,7 +21,6 @@ pub struct ComputeDevice {
 }
 
 /// Complete hardware snapshot enumerated at startup or on refresh.
-#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HardwareSummary {
@@ -29,10 +28,18 @@ pub struct HardwareSummary {
     pub logical_cores: usize,
     pub physical_cores_estimate: usize,
     pub has_avx2: bool,
+    #[serde(flatten)]
+    pub backends: BackendAvailability,
+    pub recommended_threads: u32,
+}
+
+/// Accelerator backends available in this runtime.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackendAvailability {
     pub vulkan_available: bool,
     pub cuda_available: bool,
     pub metal_available: bool,
-    pub recommended_threads: u32,
 }
 
 /// User compute device preference stored in settings.
@@ -66,8 +73,7 @@ pub fn discover_hardware() -> HardwareSummary {
         let is_gpu = matches!(dev.device_type, DeviceType::Gpu | DeviceType::Igpu);
         let id = dev
             .device_uuid
-            .clone()
-            .or_else(|| dev.device_id.clone())
+            .or(dev.device_id)
             .unwrap_or_else(|| format!("{}:{idx}", dev.kind));
 
         devices.push(ComputeDevice {
@@ -97,9 +103,11 @@ pub fn discover_hardware() -> HardwareSummary {
         logical_cores,
         physical_cores_estimate,
         has_avx2,
-        vulkan_available,
-        cuda_available,
-        metal_available,
+        backends: BackendAvailability {
+            vulkan_available,
+            cuda_available,
+            metal_available,
+        },
         recommended_threads,
     }
 }
@@ -292,11 +300,37 @@ mod tests {
             logical_cores: 12,
             physical_cores_estimate: 6,
             has_avx2: true,
-            vulkan_available: true,
-            cuda_available: false,
-            metal_available: false,
+            backends: BackendAvailability {
+                vulkan_available: true,
+                cuda_available: false,
+                metal_available: false,
+            },
             recommended_threads: 12,
         }
+    }
+
+    #[test]
+    fn grouped_backend_capabilities_keep_the_flat_ipc_contract() -> serde_json::Result<()> {
+        let json = serde_json::to_value(sample_summary(900))?;
+        assert_eq!(
+            json.get("vulkanAvailable")
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            json.get("cudaAvailable")
+                .and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            json.get("metalAvailable")
+                .and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
+        assert!(json.get("backends").is_none());
+        let restored: HardwareSummary = serde_json::from_value(json)?;
+        assert!(restored.backends.vulkan_available);
+        Ok(())
     }
 
     #[test]

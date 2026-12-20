@@ -135,6 +135,22 @@ export class MeetupStore {
   // Post-transcription multi-pass controls
   extraPassesEnabled = $state(false);
   extraPassCount = $state(2);
+  private passPlan = $state.raw<{ projectId: string; models: (string | null)[] } | null>(null);
+  private passGeneration = 0;
+  private passStop: "waiting" | "requested" | "ready" | "sent" = "waiting";
+
+  get plannedPassModels(): (string | null)[] {
+    const models = this.passPlan?.projectId === this.activeProject?.summary.id ? this.passPlan?.models : null;
+    return Array.from({ length: this.extraPassCount }, (_, index) => models?.[index] ?? null);
+  }
+
+  setPassModel(index: number, modelId: string | null): void {
+    const projectId = this.activeProject?.summary.id;
+    if (!projectId || !Number.isInteger(index) || index < 0 || index >= this.extraPassCount || this.pipeline.active) return;
+    const models = this.plannedPassModels;
+    models[index] = modelId;
+    this.passPlan = { projectId, models };
+  }
   lastBundlePath = $state<string | null>(null);
 
   // AI Provider discovery & connection status
@@ -631,16 +647,24 @@ export class MeetupStore {
       else this.showToast("остановка запрошена", "info");
       return;
     }
+    if (!this.pipeline.active || this.pipeline.mode !== "multipass") return;
+    if (this.passStop === "waiting") {
+      this.passStop = "requested";
+      this.showToast("остановка запрошена", "info");
+    } else if (this.passStop === "ready") {
+      await this.sendPassStop(this.passGeneration);
+    }
+  }
+
+  private async sendPassStop(generation: number): Promise<void> {
+    this.passStop = "sent";
     try {
-      await api.cancelTranscription();
-      this.showToast(
-        this.pipeline.mode === "multipass"
-          ? "останавливаем доп. прогоны"
-          : "останавливаем расшифровку",
-        "info",
-      );
-    } catch (err) {
-      this.showToast(api.extractErrorMessage(err), "error");
+      if (!await api.cancelTranscription()) throw new Error("не удалось остановить дополнительные прогоны");
+    } catch (error) {
+      if (generation === this.passGeneration && this.pipeline.active && this.pipeline.mode === "multipass") {
+        this.passStop = "ready";
+        this.showToast(api.extractErrorMessage(error), "error");
+      }
     }
   }
 
@@ -794,7 +818,7 @@ export class MeetupStore {
     this.extraPassCount = Math.min(5, Math.max(1, Math.round(next)));
   }
 
-  async startAdditionalPasses(countOverride?: number): Promise<void> {
+  async startAdditionalPasses(): Promise<void> {
     if (!this.activeProject || this.activeProject.segments.length === 0) {
       this.showToast("сначала выполните основную расшифровку", "info");
       return;
@@ -804,7 +828,10 @@ export class MeetupStore {
       return;
     }
 
-    const extra = Math.min(5, Math.max(1, countOverride ?? this.extraPassCount));
+    const modelIds = this.plannedPassModels;
+    const generation = ++this.passGeneration;
+    this.passStop = "waiting";
+    const extra = modelIds.length;
     const projectId = this.activeProject.summary.id;
     const totalPasses = 1 + extra;
 
@@ -822,20 +849,31 @@ export class MeetupStore {
     };
 
     try {
-      await api.runAdditionalPasses(projectId, extra, (ev) => this.handleMultiPassEvent(ev));
+      await api.runAdditionalPasses(projectId, extra, (ev) => {
+        if (generation === this.passGeneration && ev.data.projectId === projectId &&
+            this.pipeline.active && this.pipeline.mode === "multipass" && this.pipeline.projectId === projectId) {
+          this.handleMultiPassEvent(ev, generation);
+        }
+      }, modelIds);
     } catch (err) {
-      const message = api.extractErrorMessage(err);
+      if (generation !== this.passGeneration || !this.pipeline.active || this.pipeline.mode !== "multipass" || this.pipeline.projectId !== projectId) return;
       this.pipeline.active = false;
-      this.pipeline.error = message;
-      if (!message.includes("остановлен") && !message.includes("отменен")) {
+      if (err && typeof err === "object" && "code" in err && err.code === "cancelled") {
+        this.pipeline.stage = "";
+        this.showToast("дополнительные прогоны остановлены", "info");
+      } else {
+        const message = api.extractErrorMessage(err);
+        this.pipeline.error = message;
         this.showToast(message, "error");
       }
     }
   }
 
-  private handleMultiPassEvent(ev: MultiPassEvent): void {
+  private handleMultiPassEvent(ev: MultiPassEvent, generation: number): void {
     switch (ev.event) {
       case "stage":
+        if (this.passStop === "requested") void this.sendPassStop(generation);
+        else if (this.passStop === "waiting") this.passStop = "ready";
         this.pipeline.stage = ev.data.stage;
         this.pipeline.passNumber = ev.data.passNumber;
         this.pipeline.totalPasses = ev.data.totalPasses;
@@ -875,20 +913,20 @@ export class MeetupStore {
         this.lastBundlePath = ev.data.bundlePath;
         this.summaryIncludeExtraPasses = true;
         this.showToast(
-          `готово · всего ${pluralizePasses(ev.data.totalPasses)}`,
-          "success",
+          ev.data.warning || `готово · всего ${pluralizePasses(ev.data.totalPasses)}`,
+          ev.data.warning ? "info" : "success",
         );
         // Reload fresh passes list for active project and sidebar summary
         if (this.activeProject && this.activeProject.summary.id === ev.data.projectId) {
           void api.getProject(ev.data.projectId).then((fresh) => {
-            if (fresh && this.activeProject?.summary.id === fresh.summary.id) {
+            if (generation === this.passGeneration && fresh && this.activeProject?.summary.id === fresh.summary.id) {
               this.activeProject.passes = fresh.passes;
-              this.activeProject.summary = fresh.summary;
+              this.activeProject.summary.extraPassCount = fresh.summary.extraPassCount;
             }
           });
         }
         void api.listProjects().then((list) => {
-          this.projects = list;
+          if (generation === this.passGeneration) this.projects = list;
         });
         break;
 
@@ -1013,7 +1051,7 @@ export class MeetupStore {
       return;
     }
     if (this.summaryRun || this.summaryEdits.has(this.activeProject.summary.id)) return;
-    if (this.pipeline.active && this.pipeline.mode === "transcribe" &&
+    if (this.pipeline.active && (this.pipeline.mode === "transcribe" || this.summaryIncludeExtraPasses) &&
         this.pipeline.projectId === this.activeProject.summary.id) return;
 
     const projectId = this.activeProject.summary.id;

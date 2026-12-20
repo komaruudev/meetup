@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,8 @@ const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 const MAX_KV_ENTRIES: u64 = 16_384;
 /// Safety cap on string lengths inside GGUF metadata headers.
 const MAX_STRING_LEN: usize = 4 * 1024 * 1024;
+/// Maximum nesting of metadata arrays; each level occupies another parser stack frame.
+const MAX_ARRAY_DEPTH: u8 = 64;
 
 /// High-level functional role of a GGUF model file.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -46,7 +48,7 @@ pub fn parse_gguf_header(path: impl AsRef<Path>) -> AppResult<GgufHeaderInfo> {
     parse_gguf_header_from_reader(&mut reader, path_ref)
 }
 
-fn parse_gguf_header_from_reader<R: Read>(
+fn parse_gguf_header_from_reader<R: BufRead>(
     reader: &mut R,
     path: &Path,
 ) -> AppResult<GgufHeaderInfo> {
@@ -106,7 +108,7 @@ fn parse_gguf_header_from_reader<R: Read>(
                 }
             }
             _ => {
-                skip_value(reader, value_type)?;
+                skip_value(reader, value_type, 0)?;
             }
         }
     }
@@ -225,14 +227,20 @@ const fn file_type_to_quant_tag(ft: u32) -> Option<&'static str> {
     }
 }
 
-fn skip_value<R: Read>(reader: &mut R, value_type: u32) -> AppResult<()> {
+fn skip_value<R: BufRead>(reader: &mut R, value_type: u32, array_depth: u8) -> AppResult<()> {
+    // Metadata can contain other arrays. Bound recursion independently of file size.
+    if array_depth > MAX_ARRAY_DEPTH {
+        return Err(MeetupError::Model(
+            "слишком глубокая вложенность массивов GGUF".into(),
+        ));
+    }
     match value_type {
         0 | 1 | 7 => skip_exact(reader, 1),
         2 | 3 => skip_exact(reader, 2),
         4..=6 => skip_exact(reader, 4),
         8 => {
             let len = read_u64(reader)?;
-            skip_exact_u64(reader, len)
+            skip_exact(reader, len)
         }
         9 => {
             let elem_type = read_u32(reader)?;
@@ -241,10 +249,10 @@ fn skip_value<R: Read>(reader: &mut R, value_type: u32) -> AppResult<()> {
                 let total = count.checked_mul(fixed).ok_or_else(|| {
                     MeetupError::Model("переполнение размера массива GGUF".into())
                 })?;
-                skip_exact_u64(reader, total)
+                skip_exact(reader, total)
             } else {
                 for _ in 0..count {
-                    skip_value(reader, elem_type)?;
+                    skip_value(reader, elem_type, array_depth + 1)?;
                 }
                 Ok(())
             }
@@ -266,24 +274,17 @@ const fn fixed_elem_size(value_type: u32) -> Option<u64> {
     }
 }
 
-fn skip_exact<R: Read>(reader: &mut R, len: usize) -> AppResult<()> {
-    let mut buf = [0_u8; 64];
-    let mut remaining = len;
-    while remaining > 0 {
-        let take = remaining.min(buf.len());
-        reader.read_exact(&mut buf[..take])?;
-        remaining -= take;
-    }
-    Ok(())
-}
-
-fn skip_exact_u64<R: Read>(reader: &mut R, mut remaining: u64) -> AppResult<()> {
-    let mut buf = [0_u8; 4096];
-    while remaining > 0 {
-        let take_u64 = remaining.min(buf.len() as u64);
-        let take = usize::try_from(take_u64).unwrap_or(buf.len());
-        reader.read_exact(&mut buf[..take])?;
-        remaining -= take_u64;
+fn skip_exact<R: BufRead>(reader: &mut R, mut remaining: u64) -> AppResult<()> {
+    while remaining != 0 {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Err(std::io::Error::from(ErrorKind::UnexpectedEof).into());
+        }
+        let count = available
+            .len()
+            .min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        reader.consume(count);
+        remaining -= count as u64;
     }
     Ok(())
 }
@@ -299,7 +300,9 @@ fn read_gguf_string<R: Read>(reader: &mut R) -> AppResult<String> {
     }
     let mut bytes = vec![0_u8; len];
     reader.read_exact(&mut bytes)?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    // Reuse the read buffer on valid UTF-8; keep lossy decoding for older metadata.
+    Ok(String::from_utf8(bytes)
+        .unwrap_or_else(|invalid| String::from_utf8_lossy(invalid.as_bytes()).into_owned()))
 }
 
 fn read_u32<R: Read>(reader: &mut R) -> AppResult<u32> {
@@ -374,6 +377,30 @@ mod tests {
         assert_eq!(info.quantization, "Q8_0");
         assert_eq!(info.role, ModelRole::Asr);
         Ok(())
+    }
+
+    #[test]
+    fn skips_only_declared_bytes_across_buffer_refills() -> Result<(), Box<dyn std::error::Error>> {
+        let mut input = BufReader::with_capacity(2, b"abcde!".as_slice());
+        skip_exact(&mut input, 5)?;
+        assert_eq!(input.fill_buf()?, b"!");
+        assert!(
+            matches!(skip_exact(&mut input, 2), Err(MeetupError::Io(err)) if err.kind() == ErrorKind::UnexpectedEof)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_excessive_array_nesting() {
+        let mut metadata = Vec::with_capacity(70 * 12);
+        for _ in 0..70 {
+            metadata.extend_from_slice(&9_u32.to_le_bytes());
+            metadata.extend_from_slice(&1_u64.to_le_bytes());
+        }
+        assert!(matches!(
+            skip_value(&mut metadata.as_slice(), 9, 0),
+            Err(MeetupError::Model(_))
+        ));
     }
 
     #[test]

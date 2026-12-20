@@ -1,7 +1,3 @@
-// Tauri `#[tauri::command]` handlers require owned parameter types (`State<'_, AppState>`, `String`)
-// and return `CmdResult<T>` across IPC boundaries.
-#![allow(clippy::missing_errors_doc, clippy::needless_pass_by_value)]
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -35,6 +31,13 @@ use crate::storage::{
 };
 use crate::vocabulary::{self, VocabEntry, VocabProfile};
 
+/// Notifications are best-effort: a closed webview must not discard completed disk writes.
+pub(crate) fn deliver<T: Serialize>(channel: &Channel<T>, event: T) {
+    if let Err(error) = channel.send(event) {
+        tracing::debug!(%error, "IPC event receiver disconnected");
+    }
+}
+
 /// Active cancellation handles for an in-flight transcription pipeline.
 #[derive(Clone)]
 struct ActiveTranscription {
@@ -50,6 +53,15 @@ pub struct AppState {
     active_job: Mutex<Option<ActiveTranscription>>,
     active_summary: Mutex<Option<CancellationToken>>,
     active_downloads: Mutex<HashMap<String, CancellationToken>>,
+}
+
+/// Borrow managed app state directly for short synchronous IPC operations.
+impl<'a, R: tauri::Runtime> tauri::ipc::CommandArg<'a, R> for &'a AppState {
+    fn from_command(
+        command: tauri::ipc::CommandItem<'a, R>,
+    ) -> Result<Self, tauri::ipc::InvokeError> {
+        State::<AppState>::from_command(command).map(|state| state.inner())
+    }
 }
 
 impl AppState {
@@ -69,24 +81,21 @@ impl AppState {
         })
     }
 
-    fn set_active_job(&self, job: Option<ActiveTranscription>) {
-        let mut guard = self
-            .active_job
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = job;
-    }
-
-    fn begin_active_job(&self, job: ActiveTranscription) {
+    fn begin_active_job(&self) -> ActiveTranscription {
+        let job = ActiveTranscription {
+            async_cancel: CancellationToken::new(),
+            native_cancel: NativeCancelToken::new(),
+        };
         let previous = self
             .active_job
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .replace(job);
+            .replace(job.clone());
         if let Some(previous) = previous {
             previous.async_cancel.cancel();
             previous.native_cancel.cancel();
         }
+        job
     }
 
     fn cancel_active_job(&self) -> bool {
@@ -94,13 +103,11 @@ impl AppState {
             .active_job
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(ref active) = *guard {
+        guard.as_ref().is_some_and(|active| {
             active.async_cancel.cancel();
             active.native_cancel.cancel();
             true
-        } else {
-            false
-        }
+        })
     }
 
     fn set_active_summary(&self, token: Option<CancellationToken>) {
@@ -116,12 +123,10 @@ impl AppState {
             .active_summary
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(ref tok) = *guard {
+        guard.as_ref().is_some_and(|tok| {
             tok.cancel();
             true
-        } else {
-            false
-        }
+        })
     }
 
     fn register_download(&self, model_id: &str, token: CancellationToken) {
@@ -145,12 +150,10 @@ impl AppState {
             .active_downloads
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(tok) = guard.get(model_id) {
+        guard.get(model_id).is_some_and(|tok| {
             tok.cancel();
             true
-        } else {
-            false
-        }
+        })
     }
 }
 
@@ -183,6 +186,8 @@ pub struct MultipassBundleInfo {
     pub content: String,
 }
 
+/// # Errors
+/// Returns an error if initial settings, the project catalog, or vocabulary cannot be read.
 #[tauri::command]
 pub async fn get_bootstrap_state(state: State<'_, AppState>) -> CmdResult<BootstrapState> {
     let storage = state.storage.clone();
@@ -215,6 +220,8 @@ pub async fn get_bootstrap_state(state: State<'_, AppState>) -> CmdResult<Bootst
     Ok(bootstrap)
 }
 
+/// # Errors
+/// Returns an error if the hardware discovery task fails.
 #[tauri::command]
 pub async fn refresh_hardware() -> CmdResult<HardwareSummary> {
     tokio::task::spawn_blocking(hardware::discover_hardware)
@@ -227,6 +234,8 @@ pub async fn check_ffmpeg(custom_path: Option<String>) -> FfmpegStatus {
     media::detect_ffmpeg(custom_path.as_deref()).await
 }
 
+/// # Errors
+/// Returns an error if the model directory cannot be scanned.
 #[tauri::command]
 pub async fn scan_models(
     state: State<'_, AppState>,
@@ -248,31 +257,36 @@ pub async fn scan_models(
         .map_err(CommandError::from)
 }
 
+/// # Errors
+/// Returns an error if the model directory cannot be created or the settings cannot be saved.
 #[tauri::command]
 pub async fn save_settings(
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> CmdResult<AppSettings> {
     let storage = state.storage.clone();
-    let saved = settings.clone();
-    tokio::task::spawn_blocking(move || storage.save_settings(&saved))
-        .await
-        .map_err(|e| CommandError::new("runtime", e.to_string()))?
-        .map_err(CommandError::from)?;
-
-    // Ensure models directory exists whenever changed.
     if !settings.models_dir.trim().is_empty() {
-        let _ = tokio::fs::create_dir_all(&settings.models_dir).await;
+        tokio::fs::create_dir_all(&settings.models_dir)
+            .await
+            .map_err(MeetupError::from)?;
     }
-
-    Ok(settings)
+    tokio::task::spawn_blocking(move || {
+        storage.save_settings(&settings)?;
+        Ok(settings)
+    })
+    .await
+    .map_err(|e| CommandError::new("runtime", e.to_string()))?
 }
 
+/// # Errors
+/// Returns an error if the inference worker has stopped.
 #[tauri::command]
-pub fn unload_models(state: State<'_, AppState>) {
-    state.engine.unload_models();
+pub fn unload_models(state: &AppState) -> CmdResult<()> {
+    state.engine.unload_models().map_err(CommandError::from)
 }
 
+/// # Errors
+/// Returns an error for an unknown model, cancellation, or failed download or integrity check.
 #[tauri::command]
 pub async fn download_model(
     state: State<'_, AppState>,
@@ -291,7 +305,7 @@ pub async fn download_model(
     state.register_download(&model_id, cancel.clone());
 
     let result = downloader::download_catalog_model(&entry, &dest_dir, cancel, |ev| {
-        let _ = channel.send(ev);
+        deliver(&channel, ev);
     })
     .await;
 
@@ -301,10 +315,13 @@ pub async fn download_model(
         Ok(path) => Ok(path.to_string_lossy().into_owned()),
         Err(MeetupError::Cancelled) => Err(CommandError::from(MeetupError::Cancelled)),
         Err(err) => {
-            let _ = channel.send(DownloadEvent::Failed {
-                model_id,
-                message: err.to_string(),
-            });
+            deliver(
+                &channel,
+                DownloadEvent::Failed {
+                    model_id,
+                    message: err.to_string(),
+                },
+            );
             Err(CommandError::from(err))
         }
     }
@@ -312,10 +329,12 @@ pub async fn download_model(
 
 #[must_use]
 #[tauri::command]
-pub fn cancel_download(state: State<'_, AppState>, model_id: String) -> bool {
-    state.cancel_download_token(&model_id)
+pub fn cancel_download(state: &AppState, model_id: &str) -> bool {
+    state.cancel_download_token(model_id)
 }
 
+/// # Errors
+/// Returns an error if project metadata cannot be read.
 #[tauri::command]
 pub async fn list_projects(state: State<'_, AppState>) -> CmdResult<Vec<ProjectSummary>> {
     let storage = state.storage.clone();
@@ -325,6 +344,8 @@ pub async fn list_projects(state: State<'_, AppState>) -> CmdResult<Vec<ProjectS
         .map_err(CommandError::from)
 }
 
+/// # Errors
+/// Returns an error if the project snapshot cannot be read.
 #[tauri::command]
 pub async fn get_project(
     state: State<'_, AppState>,
@@ -337,6 +358,8 @@ pub async fn get_project(
         .map_err(CommandError::from)
 }
 
+/// # Errors
+/// Returns an error if the new title is invalid or cannot be saved.
 #[tauri::command]
 pub async fn rename_project(
     state: State<'_, AppState>,
@@ -350,6 +373,8 @@ pub async fn rename_project(
         .map_err(CommandError::from)
 }
 
+/// # Errors
+/// Returns an error if the project or its recording cannot be inspected.
 #[tauri::command]
 pub async fn check_project_recording(
     state: State<'_, AppState>,
@@ -368,6 +393,8 @@ pub async fn check_project_recording(
     .map_err(CommandError::from)
 }
 
+/// # Errors
+/// Returns an error for an invalid replacement or if the original media path changed.
 #[tauri::command]
 pub async fn relink_project_media(
     state: State<'_, AppState>,
@@ -385,6 +412,8 @@ pub async fn relink_project_media(
     .map_err(CommandError::from)
 }
 
+/// # Errors
+/// Returns an error if the project and its related records cannot be removed.
 #[tauri::command]
 pub async fn delete_project(state: State<'_, AppState>, project_id: String) -> CmdResult<()> {
     let storage = state.storage.clone();
@@ -394,6 +423,8 @@ pub async fn delete_project(state: State<'_, AppState>, project_id: String) -> C
         .map_err(CommandError::from)
 }
 
+/// # Errors
+/// Returns an error if the saved position cannot be read.
 #[tauri::command]
 pub async fn get_playback_position(
     state: State<'_, AppState>,
@@ -406,6 +437,8 @@ pub async fn get_playback_position(
         .map_err(CommandError::from)
 }
 
+/// # Errors
+/// Returns an error if the playback position cannot be saved.
 #[tauri::command]
 pub async fn save_playback_position(
     state: State<'_, AppState>,
@@ -419,6 +452,8 @@ pub async fn save_playback_position(
         .map_err(CommandError::from)
 }
 
+/// # Errors
+/// Returns an error if pinned projects cannot be read.
 #[tauri::command]
 pub async fn list_project_pins(state: State<'_, AppState>) -> CmdResult<Vec<String>> {
     let storage = state.storage.clone();
@@ -428,6 +463,8 @@ pub async fn list_project_pins(state: State<'_, AppState>) -> CmdResult<Vec<Stri
         .map_err(CommandError::from)
 }
 
+/// # Errors
+/// Returns an error if the pin cannot be changed.
 #[tauri::command]
 pub async fn set_project_pin(
     state: State<'_, AppState>,
@@ -441,6 +478,8 @@ pub async fn set_project_pin(
         .map_err(CommandError::from)
 }
 
+/// # Errors
+/// Returns an error if the recording bookmarks cannot be read.
 #[tauri::command]
 pub async fn list_project_bookmarks(
     state: State<'_, AppState>,
@@ -453,6 +492,8 @@ pub async fn list_project_bookmarks(
         .map_err(CommandError::from)
 }
 
+/// # Errors
+/// Returns an error for an invalid position or if updating the bookmark fails.
 #[tauri::command]
 pub async fn set_project_bookmark(
     state: State<'_, AppState>,
@@ -469,6 +510,8 @@ pub async fn set_project_bookmark(
     .map_err(CommandError::from)
 }
 
+/// # Errors
+/// Returns an error for an invalid label or if the bookmark cannot be updated.
 #[tauri::command]
 pub async fn label_project_bookmark(
     state: State<'_, AppState>,
@@ -485,6 +528,8 @@ pub async fn label_project_bookmark(
     .map_err(CommandError::from)
 }
 
+/// # Errors
+/// Returns an error if the speaker name cannot be changed in the project.
 #[tauri::command]
 pub async fn rename_speaker(
     state: State<'_, AppState>,
@@ -501,6 +546,8 @@ pub async fn rename_speaker(
     .map_err(CommandError::from)
 }
 
+/// # Errors
+/// Returns an error if the segment and its words cannot be reassigned together.
 #[tauri::command]
 pub async fn reassign_segment_speaker(
     state: State<'_, AppState>,
@@ -518,6 +565,8 @@ pub async fn reassign_segment_speaker(
     .map_err(CommandError::from)
 }
 
+/// # Errors
+/// Returns an error if updating the timed word and its search index fails.
 #[tauri::command]
 pub async fn correct_timed_word(
     state: State<'_, AppState>,
@@ -531,6 +580,8 @@ pub async fn correct_timed_word(
         .map_err(CommandError::from)
 }
 
+/// # Errors
+/// Returns an error if the full-text search cannot be evaluated.
 #[tauri::command]
 pub async fn search_transcripts(
     state: State<'_, AppState>,
@@ -543,6 +594,8 @@ pub async fn search_transcripts(
         .map_err(CommandError::from)
 }
 
+/// # Errors
+/// Returns an error if vocabulary profiles cannot be read.
 #[tauri::command]
 pub async fn list_vocab_profiles(state: State<'_, AppState>) -> CmdResult<Vec<VocabProfile>> {
     let storage = state.storage.clone();
@@ -552,18 +605,22 @@ pub async fn list_vocab_profiles(state: State<'_, AppState>) -> CmdResult<Vec<Vo
         .map_err(CommandError::from)
 }
 
+/// # Errors
+/// Returns an error if the vocabulary profile cannot be saved.
 #[tauri::command]
 pub async fn upsert_vocab_profile(
     state: State<'_, AppState>,
     profile: VocabProfile,
 ) -> CmdResult<VocabProfile> {
     let storage = state.storage.clone();
-    tokio::task::spawn_blocking(move || storage.upsert_vocab_profile(&profile))
+    tokio::task::spawn_blocking(move || storage.upsert_owned_vocab_profile(profile))
         .await
         .map_err(|e| CommandError::new("runtime", e.to_string()))?
         .map_err(CommandError::from)
 }
 
+/// # Errors
+/// Returns an error if the vocabulary profile cannot be deleted.
 #[tauri::command]
 pub async fn delete_vocab_profile(state: State<'_, AppState>, profile_id: String) -> CmdResult<()> {
     let storage = state.storage.clone();
@@ -573,6 +630,8 @@ pub async fn delete_vocab_profile(state: State<'_, AppState>, profile_id: String
         .map_err(CommandError::from)
 }
 
+/// # Errors
+/// Returns an error if the source cannot be read or parsed.
 #[tauri::command]
 pub async fn import_vocab_file(path: String) -> CmdResult<Vec<VocabEntry>> {
     let is_json = Path::new(&path)
@@ -586,6 +645,8 @@ pub async fn import_vocab_file(path: String) -> CmdResult<Vec<VocabEntry>> {
     vocabulary::import_entries(&content, is_json).map_err(CommandError::from)
 }
 
+/// # Errors
+/// Returns an error if the profile cannot be read, rendered or written.
 #[tauri::command]
 pub async fn export_vocab_file(
     state: State<'_, AppState>,
@@ -623,6 +684,8 @@ pub async fn export_vocab_file(
         .map_err(CommandError::from)
 }
 
+/// # Errors
+/// Returns an error if the project is missing, the filter is unsupported, or writing fails.
 #[tauri::command]
 pub async fn export_transcript(
     state: State<'_, AppState>,
@@ -655,6 +718,67 @@ pub async fn export_transcript(
         .map_err(CommandError::from)
 }
 
+struct RecognitionInputs {
+    settings: AppSettings,
+    models: Vec<ScannedModel>,
+    vocab: Vec<VocabEntry>,
+}
+
+impl RecognitionInputs {
+    async fn load(storage: &Storage) -> CmdResult<Self> {
+        let storage = storage.clone();
+        tokio::task::spawn_blocking(move || {
+            let settings = storage.load_settings()?;
+            let models = models::scan_models_dir(&settings.models_dir)?;
+            let vocab = vocabulary::collect_active_entries(&storage.list_vocab_profiles()?);
+            Ok(Self {
+                settings,
+                models,
+                vocab,
+            })
+        })
+        .await
+        .map_err(|e| CommandError::new("runtime", e.to_string()))?
+    }
+
+    fn plan(
+        &self,
+        count: u8,
+        ids: Option<&[Option<String>]>,
+    ) -> AppResult<Vec<(crate::engine::PassProfile, models::PassModel)>> {
+        let models = models::resolve_pass_models(
+            &self.models,
+            self.settings.active_asr_model.as_deref(),
+            ids,
+            count,
+        )?;
+        let profiles = crate::engine::build_pass_profiles(
+            count,
+            self.settings.vad_threshold,
+            self.settings.vocab_boost_strength,
+        );
+        Ok(profiles.into_iter().zip(models).collect())
+    }
+}
+
+fn required_asr(models: &[ScannedModel], settings: &AppSettings) -> CmdResult<PathBuf> {
+    models::find_model_by_role(models, ModelRole::Asr, settings.active_asr_model.as_deref())
+        .ok_or_else(|| {
+            CommandError::new(
+                "model_missing",
+                "модель распознавания (.gguf) не найдена — скачайте Orukeet в настройках",
+            )
+        })
+}
+
+fn extraction_percent(extracted_ms: u64, total_ms: Option<u64>) -> f32 {
+    // Tenths of a percent are sufficient for progress; reserve 100% for completion.
+    total_ms.filter(|n| *n != 0).map_or(20.0, |total| {
+        let tenths = ((u128::from(extracted_ms) * 1000) / u128::from(total)).min(990);
+        f32::from(u16::try_from(tenths).unwrap_or(990)) / 10.0
+    })
+}
+
 fn check_transcription_cancellation(token: &CancellationToken) -> CmdResult<()> {
     if token.is_cancelled() {
         Err(CommandError::from(MeetupError::Cancelled))
@@ -663,8 +787,99 @@ fn check_transcription_cancellation(token: &CancellationToken) -> CmdResult<()> 
     }
 }
 
+async fn transcription_project(
+    storage: &Storage,
+    media_path: &str,
+    existing_project_id: Option<String>,
+    new_project_title: Option<&str>,
+    estimated_duration_ms: Option<u64>,
+) -> CmdResult<ProjectSummary> {
+    Ok(if let Some(pid) = existing_project_id {
+        let reader = storage.clone();
+        let maybe_existing = tokio::task::spawn_blocking(move || reader.get_project(&pid))
+            .await
+            .map_err(|e| CommandError::new("runtime", e.to_string()))?
+            .map_err(CommandError::from)?;
+        if let Some(detail) = maybe_existing {
+            detail.summary
+        } else {
+            create_new_project(storage, media_path, estimated_duration_ms, None).await?
+        }
+    } else {
+        create_new_project(
+            storage,
+            media_path,
+            estimated_duration_ms,
+            new_project_title,
+        )
+        .await?
+    })
+}
+
+async fn primary_audio(
+    ffmpeg_bin: &str,
+    media_path: &str,
+    estimated_duration_ms: Option<u64>,
+    async_cancel: &CancellationToken,
+    project_id: &str,
+    channel: &Channel<TranscribeEvent>,
+) -> CmdResult<Vec<f32>> {
+    // 5. Extract 16 kHz mono PCM via FFmpeg stdout pipe asynchronously.
+    deliver(
+        channel,
+        TranscribeEvent::Stage {
+            stage: "extracting_audio".to_string(),
+            device_label: "FFmpeg".to_string(),
+            notice: None,
+        },
+    );
+
+    match media::extract_audio_pcm_16k(
+        ffmpeg_bin,
+        media_path,
+        estimated_duration_ms,
+        async_cancel,
+        |extracted_ms, total_ms| {
+            let pct = extraction_percent(extracted_ms, total_ms);
+            deliver(
+                channel,
+                TranscribeEvent::Progress {
+                    stage: "extracting_audio".to_string(),
+                    percent: pct,
+                    speed_xrt: None,
+                    device_label: "FFmpeg".to_string(),
+                },
+            );
+        },
+    )
+    .await
+    {
+        Ok(samples) => Ok(samples),
+        Err(MeetupError::Cancelled) => {
+            deliver(
+                channel,
+                TranscribeEvent::Cancelled {
+                    project_id: project_id.to_owned(),
+                },
+            );
+            Err(CommandError::from(MeetupError::Cancelled))
+        }
+        Err(err) => {
+            deliver(
+                channel,
+                TranscribeEvent::Failed {
+                    project_id: project_id.to_owned(),
+                    message: err.to_string(),
+                },
+            );
+            Err(CommandError::from(err))
+        }
+    }
+}
+
+/// # Errors
+/// Returns an error if setup, audio extraction or submitting the job fails, including cancellation.
 #[tauri::command]
-#[allow(clippy::too_many_lines)]
 pub async fn start_transcription(
     state: State<'_, AppState>,
     media_path: String,
@@ -672,19 +887,21 @@ pub async fn start_transcription(
     new_project_title: Option<String>,
     channel: Channel<TranscribeEvent>,
 ) -> CmdResult<StartTranscriptionResponse> {
-    let async_cancel = CancellationToken::new();
-    let native_cancel = NativeCancelToken::new();
-    state.begin_active_job(ActiveTranscription {
-        async_cancel: async_cancel.clone(),
-        native_cancel: native_cancel.clone(),
-    });
-    let _ = channel.send(TranscribeEvent::Stage {
-        stage: "preparing_audio".to_string(),
-        device_label: "FFmpeg".to_string(),
-        notice: None,
-    });
+    let ActiveTranscription {
+        async_cancel,
+        native_cancel,
+    } = state.begin_active_job();
+    deliver(
+        &channel,
+        TranscribeEvent::Stage {
+            stage: "preparing_audio".to_string(),
+            device_label: "FFmpeg".to_string(),
+            notice: None,
+        },
+    );
 
-    let settings = state.storage.load_settings().map_err(CommandError::from)?;
+    let inputs = RecognitionInputs::load(&state.storage).await?;
+    let settings = inputs.settings;
     check_transcription_cancellation(&async_cancel)?;
 
     // 1. Verify FFmpeg availability.
@@ -701,37 +918,17 @@ pub async fn start_transcription(
         )
     })?;
 
-    // 2. Scan external models folder & resolve ASR / VAD / Diarize GGUF paths.
-    let models_dir = settings.models_dir.clone();
-    let scanned = tokio::task::spawn_blocking(move || models::scan_models_dir(&models_dir))
-        .await
-        .map_err(|e| CommandError::new("runtime", e.to_string()))?
-        .map_err(CommandError::from)?;
-
-    check_transcription_cancellation(&async_cancel)?;
-    let asr_model_path = models::find_model_by_role(
-        &scanned,
-        ModelRole::Asr,
-        settings.active_asr_model.as_deref(),
-    )
-    .ok_or_else(|| {
-        CommandError::new(
-            "model_missing",
-            "модель распознавания (.gguf) не найдена — скачайте Orukeet в настройках",
-        )
-    })?;
-
+    let asr_model_path = required_asr(&inputs.models, &settings)?;
     let vad_model_path = models::find_model_by_role(
-        &scanned,
+        &inputs.models,
         ModelRole::Vad,
         settings.active_vad_model.as_deref(),
     );
     let diarize_model_path = models::find_model_by_role(
-        &scanned,
+        &inputs.models,
         ModelRole::Diarize,
         settings.active_diarize_model.as_deref(),
     );
-
     // 3. Probe media duration (fast non-blocking ffprobe call).
     let estimated_duration_ms = if let Some(ref probe_bin) = ffmpeg_status.ffprobe_path {
         tokio::select! {
@@ -746,90 +943,30 @@ pub async fn start_transcription(
     check_transcription_cancellation(&async_cancel)?;
 
     // 4. Create or reuse SQLite project record immediately so the workspace opens right away.
-    let project = if let Some(pid) = existing_project_id {
-        let storage = state.storage.clone();
-        let maybe_existing = tokio::task::spawn_blocking(move || storage.get_project(&pid))
-            .await
-            .map_err(|e| CommandError::new("runtime", e.to_string()))?
-            .map_err(CommandError::from)?;
-        if let Some(detail) = maybe_existing {
-            detail.summary
-        } else {
-            create_new_project(&state.storage, &media_path, estimated_duration_ms, None).await?
-        }
-    } else {
-        create_new_project(
-            &state.storage,
-            &media_path,
-            estimated_duration_ms,
-            new_project_title.as_deref(),
-        )
-        .await?
-    };
-
+    let project = transcription_project(
+        &state.storage,
+        &media_path,
+        existing_project_id,
+        new_project_title.as_deref(),
+        estimated_duration_ms,
+    )
+    .await?;
     check_transcription_cancellation(&async_cancel)?;
 
-    // Load active meetup vocabulary entries from enabled profiles.
-    let vocab_entries = {
-        let storage = state.storage.clone();
-        let profiles = tokio::task::spawn_blocking(move || storage.list_vocab_profiles())
-            .await
-            .map_err(|e| CommandError::new("runtime", e.to_string()))?
-            .map_err(CommandError::from)?;
-        vocabulary::collect_active_entries(&profiles)
-    };
-
-    // 5. Extract 16 kHz mono PCM via FFmpeg stdout pipe asynchronously.
-    let _ = channel.send(TranscribeEvent::Stage {
-        stage: "extracting_audio".to_string(),
-        device_label: "FFmpeg".to_string(),
-        notice: None,
-    });
-
-    let pcm = match media::extract_audio_pcm_16k(
+    let pcm = primary_audio(
         &ffmpeg_bin,
         &media_path,
         estimated_duration_ms,
         &async_cancel,
-        |extracted_ms, total_ms| {
-            #[allow(clippy::cast_precision_loss)]
-            let pct = total_ms.map_or(20.0_f32, |tot| {
-                if tot == 0 {
-                    20.0
-                } else {
-                    ((extracted_ms as f32 / tot as f32) * 100.0).clamp(0.0, 99.0)
-                }
-            });
-            let _ = channel.send(TranscribeEvent::Progress {
-                stage: "extracting_audio".to_string(),
-                percent: pct,
-                speed_xrt: None,
-                device_label: "FFmpeg".to_string(),
-            });
-        },
+        &project.id,
+        &channel,
     )
-    .await
-    {
-        Ok(samples) => samples,
-        Err(MeetupError::Cancelled) => {
-            let _ = channel.send(TranscribeEvent::Cancelled {
-                project_id: project.id.clone(),
-            });
-            return Err(CommandError::from(MeetupError::Cancelled));
-        }
-        Err(err) => {
-            let _ = channel.send(TranscribeEvent::Failed {
-                project_id: project.id.clone(),
-                message: err.to_string(),
-            });
-            return Err(CommandError::from(err));
-        }
-    };
-
+    .await?;
     check_transcription_cancellation(&async_cancel)?;
 
     // 6. Hand PCM buffer to the dedicated OS GGML inference worker thread.
     let job = TranscribeJob {
+        media_path,
         project_id: project.id.clone(),
         pcm,
         asr_model_path,
@@ -843,7 +980,7 @@ pub async fn start_transcription(
         language: settings.language,
         vad_threshold: settings.vad_threshold,
         decode_mode: settings.decode_mode,
-        vocab_entries,
+        vocab_entries: inputs.vocab,
         vocab_boost_strength: settings.vocab_boost_strength,
         cancel_token: native_cancel,
         storage: state.storage.clone(),
@@ -857,10 +994,12 @@ pub async fn start_transcription(
 
 #[must_use]
 #[tauri::command]
-pub fn cancel_transcription(state: State<'_, AppState>) -> bool {
+pub fn cancel_transcription(state: &AppState) -> bool {
     state.cancel_active_job()
 }
 
+/// # Errors
+/// Returns an error if the saved AI configuration cannot be read.
 #[tauri::command]
 pub async fn get_ai_settings(state: State<'_, AppState>) -> CmdResult<AiSettings> {
     let storage = state.storage.clone();
@@ -870,20 +1009,24 @@ pub async fn get_ai_settings(state: State<'_, AppState>) -> CmdResult<AiSettings
         .map_err(CommandError::from)
 }
 
+/// # Errors
+/// Returns an error if the AI configuration cannot be saved.
 #[tauri::command]
 pub async fn save_ai_settings(
     state: State<'_, AppState>,
     settings: AiSettings,
 ) -> CmdResult<AiSettings> {
     let storage = state.storage.clone();
-    let saved = settings.clone();
-    tokio::task::spawn_blocking(move || storage.save_ai_settings(&saved))
-        .await
-        .map_err(|e| CommandError::new("runtime", e.to_string()))?
-        .map_err(CommandError::from)?;
-    Ok(settings)
+    tokio::task::spawn_blocking(move || {
+        storage.save_ai_settings(&settings)?;
+        Ok(settings)
+    })
+    .await
+    .map_err(|e| CommandError::new("runtime", e.to_string()))?
 }
 
+/// # Errors
+/// Returns an error if the endpoint or its list of models is invalid or unavailable.
 #[tauri::command]
 pub async fn fetch_ai_models(
     state: State<'_, AppState>,
@@ -895,6 +1038,8 @@ pub async fn fetch_ai_models(
         .map_err(CommandError::from)
 }
 
+/// # Errors
+/// Returns an error if contacting the configured endpoint or reading its response fails.
 #[tauri::command]
 pub async fn test_ai_connection(
     state: State<'_, AppState>,
@@ -912,12 +1057,103 @@ pub async fn test_ai_connection(
     .map_err(CommandError::from)
 }
 
+async fn extract_pass_audio(
+    detail: &ProjectDetail,
+    ffmpeg_path: Option<&str>,
+    async_cancel: &CancellationToken,
+    total_passes: u8,
+    channel: &Channel<MultiPassEvent>,
+) -> CmdResult<Vec<f32>> {
+    let ffmpeg_status = tokio::select! {
+        biased;
+        () = async_cancel.cancelled() => return Err(CommandError::from(MeetupError::Cancelled)),
+        status = media::detect_ffmpeg(ffmpeg_path) => status,
+    };
+    let ffmpeg_bin = ffmpeg_status.ffmpeg_path.ok_or_else(|| {
+        CommandError::new(
+            "ffmpeg_missing",
+            "ffmpeg не найден — необходим для повторного чтения аудиопотока 16 кГц",
+        )
+    })?;
+
+    let estimated_duration_ms = if detail.summary.duration_ms > 0 {
+        u64::try_from(detail.summary.duration_ms).ok()
+    } else if let Some(ref probe_bin) = ffmpeg_status.ffprobe_path {
+        media::probe_duration_ms(probe_bin, &detail.summary.media_path)
+            .await
+            .ok()
+    } else {
+        None
+    };
+
+    deliver(
+        channel,
+        MultiPassEvent::Stage {
+            project_id: detail.summary.id.clone(),
+            pass_number: 2,
+            total_passes,
+            stage: "extracting_audio".to_string(),
+            label: format!("извлечение аудио 16 кГц для {total_passes} прогонов"),
+            device_label: "FFmpeg".to_string(),
+            notice: None,
+        },
+    );
+
+    let extracted = match media::extract_audio_pcm_16k(
+        &ffmpeg_bin,
+        &detail.summary.media_path,
+        estimated_duration_ms,
+        async_cancel,
+        |extracted_ms, total_ms| {
+            let pct = extraction_percent(extracted_ms, total_ms);
+            deliver(
+                channel,
+                MultiPassEvent::Progress {
+                    project_id: detail.summary.id.clone(),
+                    pass_number: 2,
+                    total_passes,
+                    percent: pct,
+                    speed_xrt: None,
+                    label: "извлечение аудиопотока 16 кГц".to_string(),
+                    device_label: "FFmpeg".to_string(),
+                },
+            );
+        },
+    )
+    .await
+    {
+        Ok(samples) => samples,
+        Err(MeetupError::Cancelled) => {
+            deliver(
+                channel,
+                MultiPassEvent::Cancelled {
+                    project_id: detail.summary.id.clone(),
+                },
+            );
+            return Err(CommandError::from(MeetupError::Cancelled));
+        }
+        Err(err) => {
+            deliver(
+                channel,
+                MultiPassEvent::Failed {
+                    project_id: detail.summary.id.clone(),
+                    message: err.to_string(),
+                },
+            );
+            return Err(CommandError::from(err));
+        }
+    };
+    Ok(extracted)
+}
+
+/// # Errors
+/// Returns an error for an invalid pass plan, missing recording, failed setup, or cancellation.
 #[tauri::command]
-#[allow(clippy::too_many_lines)]
 pub async fn run_additional_passes(
     state: State<'_, AppState>,
     project_id: String,
     extra_passes: u8,
+    model_ids: Option<Vec<Option<String>>>,
     channel: Channel<MultiPassEvent>,
 ) -> CmdResult<()> {
     if !(1..=MAX_EXTRA_PASSES).contains(&extra_passes) {
@@ -927,8 +1163,27 @@ pub async fn run_additional_passes(
         ));
     }
 
-    let settings = state.storage.load_settings().map_err(CommandError::from)?;
+    // Cancel any previous run and register fresh cancellation tokens.
+    let ActiveTranscription {
+        async_cancel,
+        native_cancel,
+    } = state.begin_active_job();
 
+    deliver(
+        &channel,
+        MultiPassEvent::Stage {
+            project_id: project_id.clone(),
+            pass_number: 2,
+            total_passes: extra_passes + 1,
+            stage: "preparing_audio".into(),
+            label: "подготовка прогонов".into(),
+            device_label: String::new(),
+            notice: None,
+        },
+    );
+    let inputs = RecognitionInputs::load(&state.storage).await?;
+    let plan = inputs.plan(extra_passes, model_ids.as_deref())?;
+    let settings = inputs.settings;
     let detail = {
         let storage = state.storage.clone();
         let pid = project_id.clone();
@@ -946,128 +1201,34 @@ pub async fn run_additional_passes(
         ));
     }
 
-    let models_dir = settings.models_dir.clone();
-    let scanned = tokio::task::spawn_blocking(move || models::scan_models_dir(&models_dir))
-        .await
-        .map_err(|e| CommandError::new("runtime", e.to_string()))?
-        .map_err(CommandError::from)?;
-
-    let asr_model_path = models::find_model_by_role(
-        &scanned,
-        ModelRole::Asr,
-        settings.active_asr_model.as_deref(),
-    )
-    .ok_or_else(|| {
-        CommandError::new(
-            "model_missing",
-            "модель распознавания (.gguf) не найдена — скачайте Orukeet в настройках",
-        )
-    })?;
-
+    check_transcription_cancellation(&async_cancel)?;
     let vad_model_path = models::find_model_by_role(
-        &scanned,
+        &inputs.models,
         ModelRole::Vad,
         settings.active_vad_model.as_deref(),
     );
 
-    let vocab_entries = {
-        let storage = state.storage.clone();
-        let profiles = tokio::task::spawn_blocking(move || storage.list_vocab_profiles())
-            .await
-            .map_err(|e| CommandError::new("runtime", e.to_string()))?
-            .map_err(CommandError::from)?;
-        vocabulary::collect_active_entries(&profiles)
-    };
-
-    // Cancel any previous run and register fresh cancellation tokens.
-    let _ = state.cancel_active_job();
-    let async_cancel = CancellationToken::new();
-    let native_cancel = NativeCancelToken::new();
-    state.set_active_job(Some(ActiveTranscription {
-        async_cancel: async_cancel.clone(),
-        native_cancel: native_cancel.clone(),
-    }));
-
-    let has_cached = state.engine.has_cached_audio(&project_id);
+    let has_cached = state
+        .engine
+        .has_cached_audio(&project_id, &detail.summary.media_path)
+        .await?;
     let total_passes = 1 + extra_passes;
 
     let pcm = if has_cached {
         None
     } else {
-        let ffmpeg_status = tokio::select! {
-            biased;
-            () = async_cancel.cancelled() => return Err(CommandError::from(MeetupError::Cancelled)),
-            status = media::detect_ffmpeg(settings.ffmpeg_path.as_deref()) => status,
-        };
-        let ffmpeg_bin = ffmpeg_status.ffmpeg_path.ok_or_else(|| {
-            CommandError::new(
-                "ffmpeg_missing",
-                "ffmpeg не найден — необходим для повторного чтения аудиопотока 16 кГц",
+        Some(
+            extract_pass_audio(
+                &detail,
+                settings.ffmpeg_path.as_deref(),
+                &async_cancel,
+                total_passes,
+                &channel,
             )
-        })?;
-
-        let estimated_duration_ms = if detail.summary.duration_ms > 0 {
-            u64::try_from(detail.summary.duration_ms).ok()
-        } else if let Some(ref probe_bin) = ffmpeg_status.ffprobe_path {
-            media::probe_duration_ms(probe_bin, &detail.summary.media_path)
-                .await
-                .ok()
-        } else {
-            None
-        };
-
-        let _ = channel.send(MultiPassEvent::Stage {
-            project_id: project_id.clone(),
-            pass_number: 2,
-            total_passes,
-            stage: "extracting_audio".to_string(),
-            label: format!("извлечение аудио 16 кГц для {total_passes} прогонов"),
-            device_label: "FFmpeg".to_string(),
-            notice: None,
-        });
-
-        let extracted = match media::extract_audio_pcm_16k(
-            &ffmpeg_bin,
-            &detail.summary.media_path,
-            estimated_duration_ms,
-            &async_cancel,
-            |extracted_ms, total_ms| {
-                #[allow(clippy::cast_precision_loss)]
-                let pct = total_ms.map_or(20.0_f32, |tot| {
-                    if tot == 0 {
-                        20.0
-                    } else {
-                        ((extracted_ms as f32 / tot as f32) * 100.0).clamp(0.0, 99.0)
-                    }
-                });
-                let _ = channel.send(MultiPassEvent::Progress {
-                    project_id: project_id.clone(),
-                    pass_number: 2,
-                    total_passes,
-                    percent: pct,
-                    speed_xrt: None,
-                    label: "извлечение аудиопотока 16 кГц".to_string(),
-                    device_label: "FFmpeg".to_string(),
-                });
-            },
+            .await?,
         )
-        .await
-        {
-            Ok(samples) => samples,
-            Err(MeetupError::Cancelled) => {
-                let _ = channel.send(MultiPassEvent::Cancelled { project_id });
-                return Err(CommandError::from(MeetupError::Cancelled));
-            }
-            Err(err) => {
-                let _ = channel.send(MultiPassEvent::Failed {
-                    project_id,
-                    message: err.to_string(),
-                });
-                return Err(CommandError::from(err));
-            }
-        };
-        Some(extracted)
     };
+    check_transcription_cancellation(&async_cancel)?;
 
     // Reconstruct speaker intervals from Pass 1 segments so speaker IDs remain consistent
     // across all additional passes even after application restarts.
@@ -1084,19 +1245,18 @@ pub async fn run_additional_passes(
 
     let job = MultiPassJob {
         project_id,
+        media_path: detail.summary.media_path,
         pcm,
         fallback_speaker_intervals,
-        extra_passes,
-        asr_model_path,
+        total_passes,
+        plan,
         vad_model_path,
         speaker_count_hint: settings.speaker_count_hint,
         device_preference: settings.device_preference,
         cpu_threads: settings.cpu_threads,
         unload_vram_after_run: settings.unload_vram_after_run,
         language: settings.language,
-        base_vad_threshold: settings.vad_threshold,
-        vocab_entries,
-        base_vocab_boost: settings.vocab_boost_strength,
+        vocab_entries: inputs.vocab,
         cancel_token: native_cancel,
         storage: state.storage.clone(),
         channel,
@@ -1108,6 +1268,8 @@ pub async fn run_additional_passes(
         .map_err(CommandError::from)
 }
 
+/// # Errors
+/// Returns an error if the project passes or vocabulary cannot be read.
 #[tauri::command]
 pub async fn get_multipass_bundle(
     state: State<'_, AppState>,
@@ -1133,6 +1295,8 @@ pub async fn get_multipass_bundle(
     .map_err(CommandError::from)
 }
 
+/// # Errors
+/// Returns an error if the project passes cannot be read or the rendered bundle cannot be written.
 #[tauri::command]
 pub async fn export_multipass_bundle(
     state: State<'_, AppState>,
@@ -1146,7 +1310,7 @@ pub async fn export_multipass_bundle(
             .ok_or_else(|| MeetupError::InvalidInput("проект не найден".to_string()))?;
         let profiles = storage.list_vocab_profiles()?;
         let vocab = vocabulary::collect_active_entries(&profiles);
-        let _ = write_multipass_bundle(&storage.bundles_dir(), &detail, &detail.passes, &vocab)?;
+        write_multipass_bundle(&storage.bundles_dir(), &detail, &detail.passes, &vocab)?;
         Ok(render_multipass_bundle(&detail, &detail.passes, &vocab))
     })
     .await
@@ -1159,6 +1323,8 @@ pub async fn export_multipass_bundle(
         .map_err(CommandError::from)
 }
 
+/// # Errors
+/// Returns an error if the project is unavailable or generating or saving its summary fails.
 #[tauri::command]
 pub async fn summarize_project(
     state: State<'_, AppState>,
@@ -1189,22 +1355,23 @@ pub async fn summarize_project(
     .map_err(|e| CommandError::new("runtime", e.to_string()))?
     .map_err(CommandError::from)?;
 
-    let _ = state.cancel_active_summary();
+    state.cancel_active_summary();
     let cancel = CancellationToken::new();
     state.set_active_summary(Some(cancel.clone()));
 
     let res = ai::summarize_project_streaming(
         &state.http_client,
         &state.storage,
-        &ai_settings,
-        &detail,
-        &detail.passes,
-        &vocab,
-        include_extra_passes,
-        custom_instructions.as_deref(),
+        ai::SummaryInput {
+            settings: &ai_settings,
+            detail: &detail,
+            vocab: &vocab,
+            include_extra_passes,
+            custom_instructions: custom_instructions.as_deref(),
+        },
         &cancel,
         |ev| {
-            let _ = channel.send(ev);
+            deliver(&channel, ev);
         },
     )
     .await;
@@ -1215,10 +1382,13 @@ pub async fn summarize_project(
         Ok(record) => Ok(record),
         Err(MeetupError::Cancelled) => Err(CommandError::from(MeetupError::Cancelled)),
         Err(err) => {
-            let _ = channel.send(SummaryEvent::Failed {
-                project_id,
-                message: err.to_string(),
-            });
+            deliver(
+                &channel,
+                SummaryEvent::Failed {
+                    project_id,
+                    message: err.to_string(),
+                },
+            );
             Err(CommandError::from(err))
         }
     }
@@ -1226,10 +1396,12 @@ pub async fn summarize_project(
 
 #[must_use]
 #[tauri::command]
-pub fn cancel_summarization(state: State<'_, AppState>) -> bool {
+pub fn cancel_summarization(state: &AppState) -> bool {
     state.cancel_active_summary()
 }
 
+/// # Errors
+/// Returns an error for a stale edit or if the replacement cannot be saved.
 #[tauri::command]
 pub async fn edit_project_summary(
     state: State<'_, AppState>,
@@ -1246,6 +1418,8 @@ pub async fn edit_project_summary(
     .map_err(CommandError::from)
 }
 
+/// # Errors
+/// Returns an error if there is no saved summary or the destination cannot be written.
 #[tauri::command]
 pub async fn export_summary(
     state: State<'_, AppState>,

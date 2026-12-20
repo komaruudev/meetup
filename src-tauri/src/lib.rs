@@ -19,6 +19,7 @@ use crate::storage::Storage;
 
 /// Configure native OS window vibrancy (Acrylic / Mica on Windows 10/11, Vibrancy on macOS)
 /// with graceful fallback when DWM composition is unavailable.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn apply_window_vibrancy(window: &tauri::WebviewWindow) {
     #[cfg(target_os = "windows")]
     {
@@ -42,25 +43,22 @@ fn apply_window_vibrancy(window: &tauri::WebviewWindow) {
             tracing::debug!("macOS vibrancy unavailable ({err}), using CSS glass fallback");
         }
     }
-
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        let _ = window;
-    }
 }
 
 /// Entry point for the `meetup.` Tauri v2 desktop application.
 ///
-/// # Panics
-/// Logs and exits cleanly only if Tauri itself fails to initialize the OS event loop.
+/// Logs startup and event-loop failures without panicking.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let _ = tracing_subscriber::fmt()
+    if let Err(err) = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("meetup=info,warn")),
         )
-        .try_init();
+        .try_init()
+    {
+        eprintln!("meetup: could not initialize tracing: {err}");
+    }
 
     // Silence verbose C-level ggml logs in production UI runs.
     transcribe_cpp::disable_logging();
@@ -85,6 +83,7 @@ pub fn run() {
                 .context("не удалось инициализировать состояние приложения")?;
             app.manage(state);
 
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             if let Some(window) = app.get_webview_window("main") {
                 apply_window_vibrancy(&window);
             }

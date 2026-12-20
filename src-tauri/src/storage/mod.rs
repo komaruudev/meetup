@@ -140,6 +140,75 @@ pub struct Storage {
     default_models_dir: PathBuf,
 }
 
+/// Connection-private scratch rows: dropping an unfinished run leaves history intact.
+pub(crate) struct StagedTranscriptPasses {
+    conn: Connection,
+    last_pass: i32,
+}
+
+impl StagedTranscriptPasses {
+    pub(crate) fn push(
+        &mut self,
+        pass_number: i32,
+        label: &str,
+        params_summary: &str,
+        segments: &[DialogueSegment],
+    ) -> AppResult<()> {
+        if self.last_pass.checked_add(1) != Some(pass_number) {
+            return Err(MeetupError::InvalidInput("нарушен порядок прогонов".into()));
+        }
+        let json = serde_json::to_string(segments)?;
+        self.conn.execute(
+            "INSERT INTO temp.staged_passes (id, pass_number, label, params_summary, segments_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![Uuid::new_v4().to_string(), pass_number, label, params_summary, json, Utc::now().timestamp()],
+        )?;
+        self.last_pass = pass_number;
+        Ok(())
+    }
+
+    pub(crate) fn publish(
+        mut self,
+        project_id: &str,
+        expected_media_path: &str,
+        total_passes: i32,
+    ) -> AppResult<()> {
+        if total_passes != self.last_pass {
+            return Err(MeetupError::InvalidInput(
+                "цепочка прогонов не завершена".into(),
+            ));
+        }
+        let tx = self.conn.transaction()?;
+        // Taking the write lock and checking the source are the same statement: a
+        // concurrent relink/delete cannot publish recognition for the old recording.
+        if tx.execute(
+            "UPDATE projects SET updated_at = ?2 WHERE id = ?1 AND media_path = ?3",
+            params![project_id, Utc::now().timestamp(), expected_media_path],
+        )? != 1
+        {
+            return Err(MeetupError::InvalidInput(
+                "источник записи изменился или проект удалён".into(),
+            ));
+        }
+        // SQLite requires WHERE to disambiguate UPSERT following SELECT.
+        tx.execute(
+            "INSERT INTO transcript_passes (id, project_id, pass_number, label, params_summary, segments_json, created_at)
+             SELECT id, ?1, pass_number, label, params_summary, segments_json, created_at
+             FROM temp.staged_passes WHERE pass_number <= ?2
+             ON CONFLICT(project_id, pass_number) DO UPDATE SET
+                 label = excluded.label, params_summary = excluded.params_summary,
+                 segments_json = excluded.segments_json, created_at = excluded.created_at",
+            params![project_id, total_passes],
+        )?;
+        tx.execute(
+            "DELETE FROM transcript_passes WHERE project_id = ?1 AND pass_number > ?2",
+            params![project_id, total_passes],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
 /// A saved position and optional short label within a recording.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -354,10 +423,11 @@ impl Storage {
             )
             .optional()?;
 
-        let mut settings = match raw {
-            Some(json) => serde_json::from_str::<AppSettings>(&json).unwrap_or_default(),
-            None => AppSettings::default(),
-        };
+        let mut settings = raw
+            .as_deref()
+            .map(serde_json::from_str::<AppSettings>)
+            .transpose()?
+            .unwrap_or_default();
 
         if settings.models_dir.trim().is_empty() {
             settings.models_dir = self.default_models_dir.to_string_lossy().into_owned();
@@ -394,10 +464,11 @@ impl Storage {
             )
             .optional()?;
 
-        Ok(match raw {
-            Some(json) => serde_json::from_str::<AiSettings>(&json).unwrap_or_default(),
-            None => AiSettings::default(),
-        })
+        Ok(raw
+            .as_deref()
+            .map(serde_json::from_str::<AiSettings>)
+            .transpose()?
+            .unwrap_or_default())
     }
 
     /// Persist OpenAI-compatible AI provider settings.
@@ -529,8 +600,7 @@ impl Storage {
                 "INSERT INTO segments_fts (project_id, segment_id, text) VALUES (?1, ?2, ?3)",
             )?;
 
-            for (idx, seg) in segments.iter().enumerate() {
-                let seq = i64::try_from(idx).unwrap_or(0);
+            for (seq, seg) in (0_i64..).zip(segments) {
                 let words_json = serde_json::to_string(&seg.words)?;
                 insert_seg.execute(params![
                     seg.id,
@@ -550,9 +620,8 @@ impl Storage {
         }
 
         seen_speakers.sort_unstable();
-        for (color_idx, speaker_id) in seen_speakers.into_iter().enumerate() {
+        for (color, speaker_id) in (0_i32..6).cycle().zip(seen_speakers) {
             let label = format!("спикер {speaker_id}");
-            let color = i32::try_from(color_idx % 6).unwrap_or(0);
             tx.execute(
                 "INSERT OR IGNORE INTO speakers (project_id, speaker_id, display_name, color_index)
                  VALUES (?1, ?2, ?3, ?4)",
@@ -705,7 +774,7 @@ impl Storage {
             Vec::with_capacity(usize::try_from(summary.segment_count.max(0)).unwrap_or(0));
         for row in raw_segments {
             let (id, speaker_id, start_ms, end_ms, text, words_json) = row?;
-            let words: Vec<TimedWord> = serde_json::from_str(&words_json).unwrap_or_default();
+            let words: Vec<TimedWord> = serde_json::from_str(&words_json)?;
             segments.push(DialogueSegment {
                 id,
                 speaker_id,
@@ -1212,7 +1281,7 @@ impl Storage {
         let mut profiles = Vec::new();
         for row in rows {
             let (id, name, enabled, entries_json, updated_at) = row?;
-            let entries: Vec<VocabEntry> = serde_json::from_str(&entries_json).unwrap_or_default();
+            let entries: Vec<VocabEntry> = serde_json::from_str(&entries_json)?;
             profiles.push(VocabProfile {
                 id,
                 name,
@@ -1229,13 +1298,22 @@ impl Storage {
     /// # Errors
     /// Returns an error if SQLite or JSON serialization fails.
     pub fn upsert_vocab_profile(&self, profile: &VocabProfile) -> AppResult<VocabProfile> {
+        self.upsert_owned_vocab_profile(profile.clone())
+    }
+
+    /// Save a profile supplied by the IPC command, reusing its owned entry strings.
+    ///
+    /// # Errors
+    /// Returns an error if serialization or persistence fails.
+    pub fn upsert_owned_vocab_profile(&self, mut profile: VocabProfile) -> AppResult<VocabProfile> {
         let conn = self.connect()?;
-        let id = if profile.id.trim().is_empty() {
-            Uuid::new_v4().to_string()
-        } else {
-            profile.id.clone()
-        };
-        let now = Utc::now().timestamp();
+        if profile.id.trim().is_empty() {
+            profile.id = Uuid::new_v4().to_string();
+        }
+        profile.name.truncate(profile.name.trim_end().len());
+        let leading_bytes = profile.name.len() - profile.name.trim_start().len();
+        profile.name.replace_range(..leading_bytes, "");
+        profile.updated_at = Utc::now().timestamp();
         let entries_json = serde_json::to_string(&profile.entries)?;
 
         conn.execute(
@@ -1247,21 +1325,15 @@ impl Storage {
                 entries_json = excluded.entries_json,
                 updated_at = excluded.updated_at",
             params![
-                id,
-                profile.name.trim(),
+                profile.id,
+                profile.name,
                 i32::from(profile.enabled),
                 entries_json,
-                now
+                profile.updated_at
             ],
         )?;
 
-        Ok(VocabProfile {
-            id,
-            name: profile.name.trim().to_string(),
-            enabled: profile.enabled,
-            entries: profile.entries.clone(),
-            updated_at: now,
-        })
+        Ok(profile)
     }
 
     /// Delete a vocabulary profile by ID.
@@ -1277,6 +1349,19 @@ impl Storage {
         Ok(())
     }
 
+    pub(crate) fn stage_transcript_passes(&self) -> AppResult<StagedTranscriptPasses> {
+        let conn = self.connect()?;
+        // Never hold a transaction on the main database during model loading or inference.
+        conn.pragma_update(None, "temp_store", "FILE")?;
+        conn.execute_batch(
+            "CREATE TEMP TABLE staged_passes (
+                id TEXT NOT NULL, pass_number INTEGER PRIMARY KEY, label TEXT NOT NULL,
+                params_summary TEXT NOT NULL, segments_json TEXT NOT NULL, created_at INTEGER NOT NULL
+            )",
+        )?;
+        Ok(StagedTranscriptPasses { conn, last_pass: 1 })
+    }
+
     /// Save or replace a single additional transcription pass (`pass_number >= 2`) for a project.
     ///
     /// # Errors
@@ -1289,27 +1374,34 @@ impl Storage {
         params_summary: &str,
         segments: &[DialogueSegment],
     ) -> AppResult<TranscriptPass> {
-        let conn = self.connect()?;
-        let id = Uuid::new_v4().to_string();
+        if pass_number < 2 {
+            return Err(MeetupError::InvalidInput(
+                "номер дополнительного прогона должен быть не меньше двух".into(),
+            ));
+        }
+        let mut conn = self.connect()?;
         let now = Utc::now().timestamp();
         let segments_json = serde_json::to_string(segments)?;
 
-        conn.execute(
+        let tx = conn.transaction()?;
+        let id = tx.query_row(
             "INSERT INTO transcript_passes (id, project_id, pass_number, label, params_summary, segments_json, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(project_id, pass_number) DO UPDATE SET
                 label = excluded.label,
                 params_summary = excluded.params_summary,
                 segments_json = excluded.segments_json,
-                created_at = excluded.created_at",
-            params![id, project_id, pass_number, label, params_summary, segments_json, now],
+                created_at = excluded.created_at RETURNING id",
+            params![Uuid::new_v4().to_string(), project_id, pass_number, label, params_summary, segments_json, now],
+            |row| row.get::<_, String>(0),
         )?;
 
-        conn.execute(
+        tx.execute(
             "UPDATE projects SET updated_at = ?2 WHERE id = ?1",
             params![project_id, now],
         )?;
 
+        tx.commit()?;
         Ok(TranscriptPass {
             id,
             project_id: project_id.to_string(),
@@ -1372,8 +1464,7 @@ impl Storage {
         let mut passes = Vec::new();
         for row in rows {
             let (id, pid, pass_number, label, params_summary, segments_json, created_at) = row?;
-            let segments: Vec<DialogueSegment> =
-                serde_json::from_str(&segments_json).unwrap_or_default();
+            let segments: Vec<DialogueSegment> = serde_json::from_str(&segments_json)?;
             passes.push(TranscriptPass {
                 id,
                 project_id: pid,
@@ -1395,9 +1486,21 @@ impl Storage {
         &self,
         record: &ProjectSummaryRecord,
     ) -> AppResult<ProjectSummaryRecord> {
-        let conn = self.connect()?;
+        self.save_owned_project_summary(record.clone())
+    }
+
+    /// Save an owned generation result without duplicating its Markdown.
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite transaction fails.
+    pub fn save_owned_project_summary(
+        &self,
+        mut record: ProjectSummaryRecord,
+    ) -> AppResult<ProjectSummaryRecord> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
         let now = Utc::now().timestamp();
-        conn.execute(
+        record.created_at = tx.query_row(
             "INSERT INTO project_summaries (
                 project_id, model_name, preset, include_extra_passes,
                 custom_instructions, content_md, created_at, updated_at
@@ -1409,7 +1512,7 @@ impl Storage {
                 include_extra_passes = excluded.include_extra_passes,
                 custom_instructions = excluded.custom_instructions,
                 content_md = excluded.content_md,
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at RETURNING created_at",
             params![
                 record.project_id,
                 record.model_name,
@@ -1420,16 +1523,16 @@ impl Storage {
                 record.created_at,
                 now,
             ],
+            |row| row.get::<_, i64>(0),
         )?;
-        conn.execute(
+        tx.execute(
             "UPDATE projects SET updated_at = ?2 WHERE id = ?1",
             params![record.project_id, now],
         )?;
 
-        Ok(ProjectSummaryRecord {
-            updated_at: now,
-            ..record.clone()
-        })
+        tx.commit()?;
+        record.updated_at = now;
+        Ok(record)
     }
 
     /// Load persisted AI summary for a project if one exists.
@@ -1543,6 +1646,86 @@ fn sanitize_fts_query(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_single_pass_returns_the_persisted_id() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+        let storage = Storage::open(dir.path().join("test.db"), dir.path().join("models"))?;
+        let project = storage.create_project("test", "test.mp4", 1000, None, None, None)?;
+        let original = storage.save_transcript_pass(&project.id, 2, "first", "a.gguf", &[])?;
+        let replacement = storage.save_transcript_pass(&project.id, 2, "second", "b.gguf", &[])?;
+        assert_eq!(replacement.id, original.id);
+        assert_eq!(storage.list_transcript_passes(&project.id)?, [replacement]);
+        Ok(())
+    }
+
+    #[test]
+    fn staged_passes_discarded_when_source_was_relinked_or_project_deleted() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+        let storage = Storage::open(dir.path().join("test.db"), dir.path().join("models"))?;
+        let project = storage.create_project("test", "old.mp4", 1000, None, None, None)?;
+        let original = storage.save_transcript_pass(&project.id, 2, "old", "a.gguf", &[])?;
+        let mut stale = storage.stage_transcript_passes()?;
+        stale.push(2, "new", "b.gguf", &[])?;
+        storage.relink_project_media(&project.id, "old.mp4", "new.mp4")?;
+        assert!(stale.publish(&project.id, "old.mp4", 2).is_err());
+        assert_eq!(storage.list_transcript_passes(&project.id)?, [original]);
+
+        let mut deleted = storage.stage_transcript_passes()?;
+        deleted.push(2, "new", "b.gguf", &[])?;
+        storage.delete_project(&project.id)?;
+        assert!(deleted.publish(&project.id, "new.mp4", 2).is_err());
+        assert_eq!(
+            storage.list_transcript_passes(&project.id)?,
+            [] as [TranscriptPass; 0]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn staged_passes_replace_and_trim_only_after_a_complete_successful_run() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+        let storage = Storage::open(dir.path().join("test.db"), dir.path().join("models"))?;
+        let project = storage.create_project("test", "test.mp4", 1000, None, None, None)?;
+        let mut initial = storage.stage_transcript_passes()?;
+        initial.push(2, "old", "first.gguf", &[])?;
+        initial.push(3, "old", "second.gguf", &[])?;
+        initial.publish(&project.id, "test.mp4", 3)?;
+        let original = storage.list_transcript_passes(&project.id)?;
+        let mut cancelled = storage.stage_transcript_passes()?;
+        cancelled.push(2, "cancelled", "other.gguf", &[])?;
+        assert_eq!(storage.list_transcript_passes(&project.id)?, original);
+        drop(cancelled);
+        let mut incomplete = storage.stage_transcript_passes()?;
+        assert!(incomplete.push(3, "gap", "other.gguf", &[]).is_err());
+        assert!(incomplete.publish(&project.id, "test.mp4", 3).is_err());
+
+        let conn = storage.connect()?;
+        conn.execute_batch(
+            "CREATE TRIGGER reject_trim BEFORE DELETE ON transcript_passes
+                            BEGIN SELECT RAISE(ABORT, 'fixture: trim failed'); END",
+        )?;
+        let mut failed = storage.stage_transcript_passes()?;
+        failed.push(2, "replacement", "other.gguf", &[])?;
+        assert!(failed.publish(&project.id, "test.mp4", 2).is_err());
+        assert_eq!(storage.list_transcript_passes(&project.id)?, original);
+        conn.execute_batch("DROP TRIGGER reject_trim")?;
+
+        let mut successful = storage.stage_transcript_passes()?;
+        successful.push(2, "replacement", "third.gguf", &[])?;
+        successful.publish(&project.id, "test.mp4", 2)?;
+        let current = storage.list_transcript_passes(&project.id)?;
+        assert_eq!(current.len(), 1);
+        assert_eq!(
+            current.first().map(|pass| pass.id.as_str()),
+            original.first().map(|pass| pass.id.as_str())
+        );
+        assert_eq!(
+            current.first().map(|pass| pass.params_summary.as_str()),
+            Some("third.gguf")
+        );
+        Ok(())
+    }
 
     #[test]
     fn summary_edit_is_scoped_and_preserves_generation_metadata() -> AppResult<()> {
@@ -1858,7 +2041,8 @@ mod tests {
     }
 
     #[test]
-    fn timed_word_correction_updates_transcript_and_search_atomically() -> AppResult<()> {
+    fn timed_word_correction_updates_transcript_and_search_atomically(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let storage = Storage::open(dir.path().join("test.db"), dir.path().join("models"))?;
         let project = storage.create_project("test", "test.mp4", 10_000, None, None, None)?;
@@ -1890,9 +2074,17 @@ mod tests {
         assert!(storage.correct_timed_word("wrong", &correction).is_err());
         let updated = storage.correct_timed_word(&project.id, &correction)?;
         assert_eq!(updated.text, "Rust ClickHouse!");
-        assert_eq!(updated.words[0].text, "Rust");
-        assert_eq!(updated.words[1].start_ms, 101);
-        assert_eq!(updated.words[1].speaker_id, 1);
+        let first_word = updated
+            .words
+            .first()
+            .ok_or("missing first corrected word")?;
+        let second_word = updated
+            .words
+            .get(1)
+            .ok_or("missing second corrected word")?;
+        assert_eq!(first_word.text, "Rust");
+        assert_eq!(second_word.start_ms, 101);
+        assert_eq!(second_word.speaker_id, 1);
         assert!(storage
             .correct_timed_word(&project.id, &correction)
             .is_err());
@@ -1927,7 +2119,8 @@ mod tests {
     }
 
     #[test]
-    fn reassigns_one_segment_and_its_words_without_rewriting_history() -> AppResult<()> {
+    fn reassigns_one_segment_and_its_words_without_rewriting_history(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let db_path = dir.path().join("test.db");
         let models = dir.path().join("models");
@@ -1970,8 +2163,9 @@ mod tests {
             .is_err());
         let updated = storage.reassign_segment_speaker(&first.id, "target", 1, 2)?;
         assert_eq!(updated.speaker_id, 2);
-        assert_eq!(updated.words[0].speaker_id, 2);
-        assert_eq!(updated.words[0].start_ms, 100);
+        let word = updated.words.first().ok_or("missing reassigned word")?;
+        assert_eq!(word.speaker_id, 2);
+        assert_eq!(word.start_ms, 100);
         assert_eq!(updated.text, "Tokio");
         assert!(storage
             .reassign_segment_speaker(&first.id, "target", 1, 2)
@@ -1982,11 +2176,17 @@ mod tests {
             .get_project(&first.id)?
             .ok_or_else(|| MeetupError::InvalidInput("project should exist".to_string()))?;
         assert_eq!(current.segments.len(), 2);
-        assert_eq!(current.segments[0], updated);
-        assert_eq!(current.segments[1], segments[1]);
-        assert_eq!(current.passes[0].segments, segments);
+        assert_eq!(current.segments.first(), Some(&updated));
+        assert_eq!(
+            current.segments.get(1),
+            Some(segments.get(1).ok_or("missing untouched segment")?)
+        );
+        assert_eq!(
+            current.passes.first().ok_or("missing saved pass")?.segments,
+            segments
+        );
         let hit = reopened.search_transcripts("Tokio", 1)?;
-        assert_eq!(hit[0].speaker_id, 2);
+        assert_eq!(hit.first().map(|row| row.speaker_id), Some(2));
 
         reopened.connect()?.execute(
             "UPDATE segments SET words_json = 'broken' WHERE id = 'keep'",
@@ -1996,12 +2196,19 @@ mod tests {
             reopened.reassign_segment_speaker(&first.id, "keep", 1, 2),
             Err(MeetupError::Json(_))
         ));
-        assert_eq!(reopened.search_transcripts("Rust", 1)?[0].speaker_id, 1);
+        assert_eq!(
+            reopened
+                .search_transcripts("Rust", 1)?
+                .first()
+                .map(|row| row.speaker_id),
+            Some(1)
+        );
         Ok(())
     }
 
     #[test]
-    fn fts_search_matches_punctuated_queries_without_parsing_operators() -> AppResult<()> {
+    fn fts_search_matches_punctuated_queries_without_parsing_operators(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let storage = Storage::open(dir.path().join("test.db"), dir.path().join("models"))?;
         let project = storage.create_project("test", "test.mp4", 9_000, None, None, None)?;
@@ -2034,7 +2241,10 @@ mod tests {
         ] {
             let hits = storage.search_transcripts(query, 1)?;
             assert_eq!(hits.len(), 1);
-            assert_eq!(hits[0].segment_id, expected);
+            assert_eq!(
+                hits.first().ok_or("missing search hit")?.segment_id,
+                expected
+            );
         }
         for query in ["  +_*:\\", "Tokio OR решение", "NEAR(Tokio, ClickHouse)"] {
             assert!(matches!(
@@ -2096,11 +2306,21 @@ mod tests {
             .get_project(&proj.id)?
             .ok_or("project should exist")?;
         assert_eq!(detail.segments.len(), 2);
-        assert_eq!(detail.speakers[0].display_name, "Анна");
+        assert_eq!(
+            detail
+                .speakers
+                .first()
+                .ok_or("missing speaker")?
+                .display_name,
+            "Анна"
+        );
 
         let hits = storage.search_transcripts("ClickHouse", 10)?;
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].segment_id, "seg-1");
+        assert_eq!(
+            hits.first().ok_or("missing search hit")?.segment_id,
+            "seg-1"
+        );
 
         // Settings persistence roundtrip
         let mut settings = storage.load_settings()?;
@@ -2140,7 +2360,10 @@ mod tests {
             .get_project(&proj.id)?
             .ok_or("project should exist")?;
         assert_eq!(refreshed.passes.len(), 1);
-        assert_eq!(refreshed.passes[0].pass_number, 2);
+        assert_eq!(
+            refreshed.passes.first().ok_or("missing pass")?.pass_number,
+            2
+        );
         assert!(refreshed.ai_summary.is_some());
         assert_eq!(refreshed.summary.extra_pass_count, 1);
         assert!(refreshed.summary.has_ai_summary);

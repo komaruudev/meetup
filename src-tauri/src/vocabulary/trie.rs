@@ -5,7 +5,7 @@ use crate::vocabulary::VocabEntry;
 /// Node inside the BPE/piece prefix trie for stage-1 shallow-fusion hotword boosting.
 #[derive(Debug, Default)]
 struct TrieNode {
-    children: HashMap<String, usize>,
+    id: usize,
     is_terminal: bool,
     boost_weight: f32,
 }
@@ -14,7 +14,9 @@ struct TrieNode {
 /// TDT decoders (`RunOptions::vocabulary`) and score shallow-fusion token prefixes.
 #[derive(Debug)]
 pub struct BpePrefixTrie {
-    nodes: Vec<TrieNode>,
+    // Only prefix states with outgoing transitions require a child map.
+    children: HashMap<usize, HashMap<String, TrieNode>>,
+    state_count: usize,
     boost_strength: f32,
     priority_terms: Vec<String>,
 }
@@ -25,7 +27,8 @@ impl BpePrefixTrie {
     pub fn build(entries: &[VocabEntry], boost_strength: f32) -> Self {
         let clamped_strength = boost_strength.clamp(0.0, 1.0);
         let mut trie = Self {
-            nodes: vec![TrieNode::default()],
+            children: HashMap::new(),
+            state_count: 1,
             boost_strength: clamped_strength,
             priority_terms: Vec::with_capacity(entries.len() * 2),
         };
@@ -73,14 +76,22 @@ impl BpePrefixTrie {
         if tokens.is_empty() || self.boost_strength <= f32::EPSILON {
             return 0.0;
         }
-        let mut cursor = 0_usize;
-        for &tok in tokens {
-            let Some(&next) = self.nodes[cursor].children.get(tok) else {
+        let mut cursor = 0;
+        let mut matched = None;
+        for &piece in tokens {
+            let Some(node) = self
+                .children
+                .get(&cursor)
+                .and_then(|children| children.get(piece))
+            else {
                 return 0.0;
             };
-            cursor = next;
+            cursor = node.id;
+            matched = Some(node);
         }
-        let node = &self.nodes[cursor];
+        let Some(node) = matched else {
+            return 0.0;
+        };
         if node.is_terminal {
             node.boost_weight
         } else {
@@ -91,8 +102,8 @@ impl BpePrefixTrie {
 
     /// Total number of trie states allocated (useful for diagnostics/tests).
     #[must_use]
-    pub fn state_count(&self) -> usize {
-        self.nodes.len()
+    pub const fn state_count(&self) -> usize {
+        self.state_count
     }
 
     fn insert_phrase_with_casing_variants(&mut self, phrase: &str, weight: f32) {
@@ -113,26 +124,24 @@ impl BpePrefixTrie {
     }
 
     fn insert_tokens(&mut self, phrase: &str, weight: f32) {
-        let mut cursor = 0_usize;
-        for piece in split_subword_pieces(phrase) {
-            let next_idx = if let Some(&existing) = self.nodes[cursor].children.get(piece) {
-                existing
+        let mut cursor = 0;
+        let mut pieces = split_subword_pieces(phrase).peekable();
+        while let Some(piece) = pieces.next() {
+            let children = self.children.entry(cursor).or_default();
+            let node = if let Some(node) = children.get_mut(piece) {
+                node
             } else {
-                let idx = self.nodes.len();
-                self.nodes.push(TrieNode::default());
-                self.nodes[cursor].children.insert(piece.to_string(), idx);
-                idx
+                let id = self.state_count;
+                self.state_count += 1;
+                children.entry(piece.to_string()).or_insert(TrieNode {
+                    id,
+                    is_terminal: false,
+                    boost_weight: 0.0,
+                })
             };
-            if self.nodes[next_idx].boost_weight < weight {
-                self.nodes[next_idx].boost_weight = weight;
-            }
-            cursor = next_idx;
-        }
-        if cursor != 0 {
-            self.nodes[cursor].is_terminal = true;
-            if self.nodes[cursor].boost_weight < weight {
-                self.nodes[cursor].boost_weight = weight;
-            }
+            node.boost_weight = node.boost_weight.max(weight);
+            node.is_terminal |= pieces.peek().is_none();
+            cursor = node.id;
         }
     }
 

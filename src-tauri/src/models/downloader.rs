@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufRead, BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -67,7 +67,11 @@ where
     let final_path = dest_dir.join(&catalog.file_name);
     let part_path = dest_dir.join(format!("{}.part", catalog.file_name));
 
-    let existing_bytes = tokio::fs::metadata(&part_path).await.map_or(0, |m| m.len());
+    let existing_bytes = match tokio::fs::metadata(&part_path).await {
+        Ok(metadata) => metadata.len(),
+        Err(error) if error.kind() == ErrorKind::NotFound => 0,
+        Err(error) => return Err(error.into()),
+    };
 
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(20))
@@ -103,7 +107,7 @@ where
 
     let total_bytes = response
         .content_length()
-        .map_or(catalog.size_bytes, |cl| downloaded_bytes + cl);
+        .map_or(catalog.size_bytes, |cl| downloaded_bytes.saturating_add(cl));
 
     on_event(DownloadEvent::Started {
         model_id: catalog.id.clone(),
@@ -184,7 +188,11 @@ where
             .map_err(|e| MeetupError::Download(format!("ошибка проверки хеша: {e}")))??;
 
         if !actual.eq_ignore_ascii_case(&catalog.sha256) {
-            let _ = tokio::fs::remove_file(part_path).await;
+            tokio::fs::remove_file(part_path).await.map_err(|err| {
+                MeetupError::Download(format!(
+                    "контрольная сумма SHA-256 не совпала; не удалось удалить неполный файл: {err}"
+                ))
+            })?;
             return Err(MeetupError::Download(
                 "контрольная сумма SHA-256 не совпала, файл удалён — попробуйте скачать снова"
                     .to_string(),
@@ -192,9 +200,6 @@ where
         }
     }
 
-    if tokio::fs::try_exists(final_path).await.unwrap_or(false) {
-        let _ = tokio::fs::remove_file(final_path).await;
-    }
     tokio::fs::rename(part_path, final_path).await?;
 
     on_event(DownloadEvent::Completed {
@@ -205,6 +210,14 @@ where
     Ok(final_path.to_path_buf())
 }
 
+fn hex_digit(nibble: u8) -> char {
+    char::from(if nibble < 10 {
+        b'0' + nibble
+    } else {
+        b'a' + (nibble - 10)
+    })
+}
+
 /// Compute lowercase hex SHA-256 digest of a file using buffered streaming I/O.
 ///
 /// # Errors
@@ -213,21 +226,44 @@ pub fn compute_sha256_hex(path: impl AsRef<Path>) -> AppResult<String> {
     let file = File::open(path)?;
     let mut reader = BufReader::with_capacity(256 * 1024, file);
     let mut hasher = Sha256::new();
-    let mut buf = vec![0_u8; 64 * 1024].into_boxed_slice();
-
     loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
+        let bytes = reader.fill_buf()?;
+        if bytes.is_empty() {
             break;
         }
-        hasher.update(&buf[..n]);
+        hasher.update(bytes);
+        let consumed = bytes.len();
+        reader.consume(consumed);
     }
 
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(digest.len() * 2);
     for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
+        hex.push(hex_digit(byte >> 4));
+        hex.push(hex_digit(byte & 0x0f));
     }
     Ok(hex)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hashes_empty_and_multibuffer_files() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("download.part");
+        std::fs::write(&path, [])?;
+        assert_eq!(
+            compute_sha256_hex(&path)?,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let bytes = vec![b'a'; 1_000_000];
+        std::fs::write(&path, bytes)?;
+        assert_eq!(
+            compute_sha256_hex(&path)?,
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+        Ok(())
+    }
 }

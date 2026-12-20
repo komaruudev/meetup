@@ -1,3 +1,5 @@
+mod multipass;
+
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
@@ -11,11 +13,12 @@ use transcribe_cpp::{
     TranscriptStyle, VadOptions, VadSessionOptions, WhisperRunOptions,
 };
 
+use crate::commands::deliver;
 use crate::diarization::{align_words_to_speakers, DialogueSegment, SpeakerInterval, TimedWord};
 use crate::error::{AppResult, MeetupError};
-use crate::export::write_multipass_bundle;
 use crate::hardware::{self, DevicePreference, ResolvedCompute};
 use crate::media::TARGET_SAMPLE_RATE;
+use crate::models::PassModel;
 use crate::storage::{DecodeMode, Storage, TranscriptPass};
 use crate::vocabulary::postprocess::VocabPostProcessor;
 use crate::vocabulary::trie::BpePrefixTrie;
@@ -104,7 +107,8 @@ pub enum MultiPassEvent {
     Completed {
         project_id: String,
         total_passes: u8,
-        bundle_path: String,
+        bundle_path: Option<String>,
+        warning: Option<String>,
     },
     Cancelled {
         project_id: String,
@@ -158,7 +162,6 @@ pub fn build_pass_profiles(
     profiles
 }
 
-#[allow(clippy::too_many_lines)]
 fn build_single_pass_profile(
     idx: u8,
     base_vad_threshold: f32,
@@ -166,127 +169,150 @@ fn build_single_pass_profile(
 ) -> PassProfile {
     let pass_number = idx + 1;
     match idx {
-        1 => {
-            let vad = (base_vad_threshold - 0.04).clamp(0.15, 0.90);
-            let vocab = (base_vocab_boost + 0.25).clamp(0.75, 1.0);
-            PassProfile {
-                pass_number,
-                label: "beam + усиленный словарь".to_string(),
-                params_summary: format!("BeamSearch, VAD={vad:.2}, словарь={vocab:.2}"),
-                decode_mode: DecodeMode::BeamSearch,
-                vad_threshold: vad,
-                vad_min_speech_ms: 220,
-                vad_min_silence_ms: 320,
-                vad_speech_pad_ms: 160,
-                vad_max_speech_ms: 26_000,
-                fallback_chunk_sec: 22,
-                fallback_shift_sec: 4,
-                vocab_boost_strength: vocab,
-                whisper_temperature: 0.0,
-                whisper_temperature_inc: 0.2,
-                whisper_no_speech_thold: 0.55,
-                whisper_logprob_thold: -1.0,
-                prefer_verbatim: false,
-            }
-        }
-        2 => {
-            let vad = (base_vad_threshold - 0.14).clamp(0.15, 0.85);
-            let vocab = (base_vocab_boost + 0.15).clamp(0.55, 0.95);
-            PassProfile {
-                pass_number,
-                label: "тихие реплики (ниже VAD) + широкий контекст".to_string(),
-                params_summary: format!("BeamSearch, VAD={vad:.2}, pad=240ms, t=0.2"),
-                decode_mode: DecodeMode::BeamSearch,
-                vad_threshold: vad,
-                vad_min_speech_ms: 160,
-                vad_min_silence_ms: 220,
-                vad_speech_pad_ms: 240,
-                vad_max_speech_ms: 22_000,
-                fallback_chunk_sec: 18,
-                fallback_shift_sec: 7,
-                vocab_boost_strength: vocab,
-                whisper_temperature: 0.2,
-                whisper_temperature_inc: 0.2,
-                whisper_no_speech_thold: 0.45,
-                whisper_logprob_thold: -1.2,
-                prefer_verbatim: true,
-            }
-        }
-        3 => {
-            let vad = (base_vad_threshold - 0.08).clamp(0.15, 0.90);
-            let vocab = (base_vocab_boost + 0.10).clamp(0.50, 0.92);
-            PassProfile {
-                pass_number,
-                label: "короткие окна VAD + вариативность".to_string(),
-                params_summary: format!("BeamSearch, VAD={vad:.2}, max=15s, t=0.35"),
-                decode_mode: DecodeMode::BeamSearch,
-                vad_threshold: vad,
-                vad_min_speech_ms: 180,
-                vad_min_silence_ms: 180,
-                vad_speech_pad_ms: 200,
-                vad_max_speech_ms: 15_000,
-                fallback_chunk_sec: 15,
-                fallback_shift_sec: 10,
-                vocab_boost_strength: vocab,
-                whisper_temperature: 0.35,
-                whisper_temperature_inc: 0.2,
-                whisper_no_speech_thold: 0.50,
-                whisper_logprob_thold: -1.1,
-                prefer_verbatim: true,
-            }
-        }
-        4 => {
-            let vad = (base_vad_threshold + 0.06).clamp(0.20, 0.92);
-            let vocab = (base_vocab_boost + 0.20).clamp(0.60, 0.98);
-            PassProfile {
-                pass_number,
-                label: "длинные окна + строгий VAD".to_string(),
-                params_summary: format!("BeamSearch, VAD={vad:.2}, max=29s, словарь={vocab:.2}"),
-                decode_mode: DecodeMode::BeamSearch,
-                vad_threshold: vad,
-                vad_min_speech_ms: 280,
-                vad_min_silence_ms: 420,
-                vad_speech_pad_ms: 140,
-                vad_max_speech_ms: 29_000,
-                fallback_chunk_sec: 28,
-                fallback_shift_sec: 12,
-                vocab_boost_strength: vocab,
-                whisper_temperature: 0.15,
-                whisper_temperature_inc: 0.25,
-                whisper_no_speech_thold: 0.65,
-                whisper_logprob_thold: -0.85,
-                prefer_verbatim: false,
-            }
-        }
-        _ => {
-            let vad = (base_vad_threshold - 0.10).clamp(0.15, 0.90);
-            let vocab = (base_vocab_boost * 0.85).clamp(0.35, 0.85);
-            PassProfile {
-                pass_number,
-                label: "сдвинутое разбиение + мягкий словарь".to_string(),
-                params_summary: format!("Greedy, VAD={vad:.2}, pad=300ms, t=0.45"),
-                decode_mode: DecodeMode::Greedy,
-                vad_threshold: vad,
-                vad_min_speech_ms: 200,
-                vad_min_silence_ms: 260,
-                vad_speech_pad_ms: 300,
-                vad_max_speech_ms: 20_000,
-                fallback_chunk_sec: 20,
-                fallback_shift_sec: 5,
-                vocab_boost_strength: vocab,
-                whisper_temperature: 0.45,
-                whisper_temperature_inc: 0.2,
-                whisper_no_speech_thold: 0.40,
-                whisper_logprob_thold: -1.3,
-                prefer_verbatim: false,
-            }
-        }
+        1 => vocabulary_pass(pass_number, base_vad_threshold, base_vocab_boost),
+        2 => quiet_speech_pass(pass_number, base_vad_threshold, base_vocab_boost),
+        3 => short_window_pass(pass_number, base_vad_threshold, base_vocab_boost),
+        4 => long_window_pass(pass_number, base_vad_threshold, base_vocab_boost),
+        _ => shifted_pass(pass_number, base_vad_threshold, base_vocab_boost),
+    }
+}
+
+fn vocabulary_pass(pass_number: u8, base_vad_threshold: f32, base_vocab_boost: f32) -> PassProfile {
+    let vad = (base_vad_threshold - 0.04).clamp(0.15, 0.90);
+    let vocab = (base_vocab_boost + 0.25).clamp(0.75, 1.0);
+    PassProfile {
+        pass_number,
+        label: "beam + усиленный словарь".to_string(),
+        params_summary: format!("BeamSearch, VAD={vad:.2}, словарь={vocab:.2}"),
+        decode_mode: DecodeMode::BeamSearch,
+        vad_threshold: vad,
+        vad_min_speech_ms: 220,
+        vad_min_silence_ms: 320,
+        vad_speech_pad_ms: 160,
+        vad_max_speech_ms: 26_000,
+        fallback_chunk_sec: 22,
+        fallback_shift_sec: 4,
+        vocab_boost_strength: vocab,
+        whisper_temperature: 0.0,
+        whisper_temperature_inc: 0.2,
+        whisper_no_speech_thold: 0.55,
+        whisper_logprob_thold: -1.0,
+        prefer_verbatim: false,
+    }
+}
+
+fn quiet_speech_pass(
+    pass_number: u8,
+    base_vad_threshold: f32,
+    base_vocab_boost: f32,
+) -> PassProfile {
+    let vad = (base_vad_threshold - 0.14).clamp(0.15, 0.85);
+    let vocab = (base_vocab_boost + 0.15).clamp(0.55, 0.95);
+    PassProfile {
+        pass_number,
+        label: "тихие реплики (ниже VAD) + широкий контекст".to_string(),
+        params_summary: format!("BeamSearch, VAD={vad:.2}, pad=240ms, t=0.2"),
+        decode_mode: DecodeMode::BeamSearch,
+        vad_threshold: vad,
+        vad_min_speech_ms: 160,
+        vad_min_silence_ms: 220,
+        vad_speech_pad_ms: 240,
+        vad_max_speech_ms: 22_000,
+        fallback_chunk_sec: 18,
+        fallback_shift_sec: 7,
+        vocab_boost_strength: vocab,
+        whisper_temperature: 0.2,
+        whisper_temperature_inc: 0.2,
+        whisper_no_speech_thold: 0.45,
+        whisper_logprob_thold: -1.2,
+        prefer_verbatim: true,
+    }
+}
+
+fn short_window_pass(
+    pass_number: u8,
+    base_vad_threshold: f32,
+    base_vocab_boost: f32,
+) -> PassProfile {
+    let vad = (base_vad_threshold - 0.08).clamp(0.15, 0.90);
+    let vocab = (base_vocab_boost + 0.10).clamp(0.50, 0.92);
+    PassProfile {
+        pass_number,
+        label: "короткие окна VAD + вариативность".to_string(),
+        params_summary: format!("BeamSearch, VAD={vad:.2}, max=15s, t=0.35"),
+        decode_mode: DecodeMode::BeamSearch,
+        vad_threshold: vad,
+        vad_min_speech_ms: 180,
+        vad_min_silence_ms: 180,
+        vad_speech_pad_ms: 200,
+        vad_max_speech_ms: 15_000,
+        fallback_chunk_sec: 15,
+        fallback_shift_sec: 10,
+        vocab_boost_strength: vocab,
+        whisper_temperature: 0.35,
+        whisper_temperature_inc: 0.2,
+        whisper_no_speech_thold: 0.50,
+        whisper_logprob_thold: -1.1,
+        prefer_verbatim: true,
+    }
+}
+
+fn long_window_pass(
+    pass_number: u8,
+    base_vad_threshold: f32,
+    base_vocab_boost: f32,
+) -> PassProfile {
+    let vad = (base_vad_threshold + 0.06).clamp(0.20, 0.92);
+    let vocab = (base_vocab_boost + 0.20).clamp(0.60, 0.98);
+    PassProfile {
+        pass_number,
+        label: "длинные окна + строгий VAD".to_string(),
+        params_summary: format!("BeamSearch, VAD={vad:.2}, max=29s, словарь={vocab:.2}"),
+        decode_mode: DecodeMode::BeamSearch,
+        vad_threshold: vad,
+        vad_min_speech_ms: 280,
+        vad_min_silence_ms: 420,
+        vad_speech_pad_ms: 140,
+        vad_max_speech_ms: 29_000,
+        fallback_chunk_sec: 28,
+        fallback_shift_sec: 12,
+        vocab_boost_strength: vocab,
+        whisper_temperature: 0.15,
+        whisper_temperature_inc: 0.25,
+        whisper_no_speech_thold: 0.65,
+        whisper_logprob_thold: -0.85,
+        prefer_verbatim: false,
+    }
+}
+
+fn shifted_pass(pass_number: u8, base_vad_threshold: f32, base_vocab_boost: f32) -> PassProfile {
+    let vad = (base_vad_threshold - 0.10).clamp(0.15, 0.90);
+    let vocab = (base_vocab_boost * 0.85).clamp(0.35, 0.85);
+    PassProfile {
+        pass_number,
+        label: "сдвинутое разбиение + мягкий словарь".to_string(),
+        params_summary: format!("Greedy, VAD={vad:.2}, pad=300ms, t=0.45"),
+        decode_mode: DecodeMode::Greedy,
+        vad_threshold: vad,
+        vad_min_speech_ms: 200,
+        vad_min_silence_ms: 260,
+        vad_speech_pad_ms: 300,
+        vad_max_speech_ms: 20_000,
+        fallback_chunk_sec: 20,
+        fallback_shift_sec: 5,
+        vocab_boost_strength: vocab,
+        whisper_temperature: 0.45,
+        whisper_temperature_inc: 0.2,
+        whisper_no_speech_thold: 0.40,
+        whisper_logprob_thold: -1.3,
+        prefer_verbatim: false,
     }
 }
 
 /// Complete job payload handed from the async command to the dedicated OS worker thread.
 pub struct TranscribeJob {
     pub project_id: String,
+    pub media_path: String,
     pub pcm: Vec<f32>,
     pub asr_model_path: PathBuf,
     pub vad_model_path: Option<PathBuf>,
@@ -309,20 +335,19 @@ pub struct TranscribeJob {
 /// Job payload for running 1..=5 additional complementary STT passes on a project.
 pub struct MultiPassJob {
     pub project_id: String,
+    pub media_path: String,
     /// `None` reuses the worker's cached 16 kHz PCM stream; `Some` supplies freshly extracted PCM.
     pub pcm: Option<Vec<f32>>,
     pub fallback_speaker_intervals: Vec<SpeakerInterval>,
-    pub extra_passes: u8,
-    pub asr_model_path: PathBuf,
+    pub total_passes: u8,
+    pub plan: Vec<(PassProfile, PassModel)>,
     pub vad_model_path: Option<PathBuf>,
     pub speaker_count_hint: Option<u32>,
     pub device_preference: DevicePreference,
     pub cpu_threads: u32,
     pub unload_vram_after_run: bool,
     pub language: String,
-    pub base_vad_threshold: f32,
     pub vocab_entries: Vec<VocabEntry>,
-    pub base_vocab_boost: f32,
     pub cancel_token: NativeCancelToken,
     pub storage: Storage,
     pub channel: Channel<MultiPassEvent>,
@@ -333,7 +358,8 @@ enum WorkerMessage {
     MultiPass(Box<MultiPassJob>),
     HasCachedAudio {
         project_id: String,
-        reply: mpsc::Sender<bool>,
+        media_path: String,
+        reply: tokio::sync::oneshot::Sender<bool>,
     },
     UnloadModels,
 }
@@ -360,12 +386,17 @@ impl EngineHandle {
                     match msg {
                         WorkerMessage::Transcribe(job) => worker.run_job(*job),
                         WorkerMessage::MultiPass(job) => worker.run_multipass_job(*job),
-                        WorkerMessage::HasCachedAudio { project_id, reply } => {
-                            let hit = worker
-                                .cached_audio
-                                .as_ref()
-                                .is_some_and(|c| c.project_id == project_id && !c.pcm.is_empty());
-                            let _ = reply.send(hit);
+                        WorkerMessage::HasCachedAudio {
+                            project_id,
+                            media_path,
+                            reply,
+                        } => {
+                            let hit = worker.cached_audio.as_ref().is_some_and(|c| {
+                                c.matches(&project_id, &media_path) && !c.pcm.is_empty()
+                            });
+                            if reply.send(hit).is_err() {
+                                tracing::debug!("audio cache query receiver disconnected");
+                            }
                         }
                         WorkerMessage::UnloadModels => worker.unload_all(),
                     }
@@ -399,25 +430,31 @@ impl EngineHandle {
     }
 
     /// Check without shared mutexes whether the worker currently caches 16 kHz PCM for `project_id`.
-    #[must_use]
-    pub fn has_cached_audio(&self, project_id: &str) -> bool {
-        let (reply_tx, reply_rx) = mpsc::channel();
-        if self
-            .tx
+    ///
+    /// # Errors
+    /// Returns an error if the inference worker is no longer available.
+    pub async fn has_cached_audio(&self, project_id: &str, media_path: &str) -> AppResult<bool> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.tx
             .send(WorkerMessage::HasCachedAudio {
                 project_id: project_id.to_string(),
-                reply: reply_tx,
+                media_path: media_path.to_string(),
+                reply,
             })
-            .is_err()
-        {
-            return false;
-        }
-        reply_rx.recv().unwrap_or(false)
+            .map_err(|_| MeetupError::Engine("поток распознавания недоступен".into()))?;
+        result.await.map_err(|_| {
+            MeetupError::Engine("поток распознавания завершился до проверки кэша".into())
+        })
     }
 
     /// Explicitly release cached GPU/CPU model weights to free VRAM immediately.
-    pub fn unload_models(&self) {
-        let _ = self.tx.send(WorkerMessage::UnloadModels);
+    ///
+    /// # Errors
+    /// Returns an error when the inference worker has stopped.
+    pub fn unload_models(&self) -> AppResult<()> {
+        self.tx
+            .send(WorkerMessage::UnloadModels)
+            .map_err(|_| MeetupError::Engine("поток распознавания недоступен".into()))
     }
 }
 
@@ -430,80 +467,139 @@ struct CachedModel {
 
 struct CachedAudio {
     project_id: String,
+    media_path: String,
     pcm: Vec<f32>,
     speaker_intervals: Vec<SpeakerInterval>,
+}
+
+impl CachedAudio {
+    fn matches(&self, project_id: &str, media_path: &str) -> bool {
+        self.project_id == project_id && self.media_path == media_path
+    }
 }
 
 /// State owned exclusively by the dedicated OS inference thread.
 #[derive(Default)]
 struct InferenceWorker {
     asr: Option<CachedModel>,
+    asr_route: Option<(DevicePreference, u32, ResolvedCompute)>,
     vad: Option<CachedModel>,
     diarize: Option<CachedModel>,
     cached_audio: Option<CachedAudio>,
 }
 
 impl InferenceWorker {
+    fn unload_accelerated(&mut self) {
+        if self
+            .asr_route
+            .as_ref()
+            .is_some_and(|(_, _, r)| r.backend != Backend::Cpu)
+        {
+            self.unload_all();
+        }
+    }
+
     fn unload_all(&mut self) {
+        self.asr_route = None;
         self.asr = None;
         self.vad = None;
         self.diarize = None;
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn run_job(&mut self, job: TranscribeJob) {
-        let wall_start = Instant::now();
-        let total_samples = job.pcm.len();
-        let audio_duration_ms = i64::try_from((total_samples as u64) / 16).unwrap_or(0);
-        #[allow(clippy::cast_precision_loss)]
-        let audio_duration_sec = (total_samples as f32) / (TARGET_SAMPLE_RATE as f32);
+    fn run_job(&mut self, mut job: TranscribeJob) {
+        let start = Instant::now();
+        let event = match self.transcribe(&mut job, start) {
+            Ok(event) => event,
+            Err(MeetupError::Cancelled) => TranscribeEvent::Cancelled {
+                project_id: job.project_id,
+            },
+            Err(err) => TranscribeEvent::Failed {
+                project_id: job.project_id,
+                message: err.to_string(),
+            },
+        };
+        if job.unload_vram_after_run {
+            self.unload_accelerated();
+        }
+        deliver(&job.channel, event);
+    }
 
-        // 1. Load ASR model with transparent CPU fallback if GPU allocation fails.
-        let (asr_model, resolved) = match self.load_asr_with_fallback(
+    fn transcribe(
+        &mut self,
+        job: &mut TranscribeJob,
+        start: Instant,
+    ) -> AppResult<TranscribeEvent> {
+        let duration = sample_duration(job.pcm.len());
+        let duration_ms = i64::try_from(duration.as_millis())
+            .map_err(|_| MeetupError::Media("слишком длинная запись".into()))?;
+        let (asr, device) = self.load_asr_with_fallback(
             &job.asr_model_path,
             &job.device_preference,
             job.cpu_threads,
+            false,
             |device_label, notice| {
-                let _ = job.channel.send(TranscribeEvent::Stage {
-                    stage: "loading_model".to_string(),
-                    device_label: device_label.to_string(),
-                    notice,
-                });
+                deliver(
+                    &job.channel,
+                    TranscribeEvent::Stage {
+                        stage: "loading_model".into(),
+                        device_label: device_label.into(),
+                        notice,
+                    },
+                );
             },
-        ) {
-            Ok(pair) => pair,
-            Err(err) => {
-                let _ = job.channel.send(TranscribeEvent::Failed {
-                    project_id: job.project_id,
-                    message: err.to_string(),
-                });
-                return;
-            }
-        };
-
-        let active_device_label = format_active_device_label(&asr_model, &resolved);
-        let asr_file_name = job
-            .asr_model_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(str::to_string);
-
-        let _ = job.storage.update_project_meta(
+        )?;
+        let device_label = format_active_device_label(&asr, &device);
+        job.storage.update_project_meta(
             &job.project_id,
-            Some(audio_duration_ms),
+            Some(duration_ms),
             (job.language != "auto").then_some(job.language.as_str()),
-            asr_file_name.as_deref(),
-            Some(active_device_label.as_str()),
-        );
-
+            job.asr_model_path.file_name().and_then(|n| n.to_str()),
+            Some(&device_label),
+        )?;
         if job.cancel_token.is_cancelled() {
-            let _ = job.channel.send(TranscribeEvent::Cancelled {
-                project_id: job.project_id,
-            });
-            return;
+            return Err(MeetupError::Cancelled);
         }
+        let windows = self.primary_windows(job)?;
+        let speaker_intervals = if job.diarization_enabled {
+            match self.run_diarization(job, &device, &device_label) {
+                Ok(intervals) => intervals,
+                Err(MeetupError::Cancelled) => return Err(MeetupError::Cancelled),
+                Err(err) => {
+                    tracing::warn!("Diarization skipped: {err}");
+                    deliver(
+                        &job.channel,
+                        TranscribeEvent::Stage {
+                            stage: "transcribing".into(),
+                            device_label: device_label.clone(),
+                            notice: Some(format!("разделение спикеров пропущено: {err}")),
+                        },
+                    );
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let segments =
+            Self::primary_segments(job, &asr, &windows, &speaker_intervals, &device_label)?;
+        job.storage
+            .save_project_segments(&job.project_id, &segments)?;
+        self.cached_audio = Some(CachedAudio {
+            project_id: job.project_id.clone(),
+            media_path: std::mem::take(&mut job.media_path),
+            pcm: std::mem::take(&mut job.pcm),
+            speaker_intervals,
+        });
+        Ok(TranscribeEvent::Completed {
+            project_id: std::mem::take(&mut job.project_id),
+            total_segments: segments.len(),
+            duration_ms,
+            speed_xrt: duration.as_secs_f32() / start.elapsed().as_secs_f32().max(0.05),
+            device_label,
+        })
+    }
 
-        // 2. VAD speech windowing (Silero VAD GGUF if installed, else energy-guided sliding windows).
+    fn primary_windows(&mut self, job: &TranscribeJob) -> AppResult<Vec<(usize, usize)>> {
         let vad_cfg = VadWindowConfig {
             threshold: job.vad_threshold,
             min_speech_ms: 250,
@@ -513,70 +609,47 @@ impl InferenceWorker {
             fallback_chunk_sec: FALLBACK_CHUNK_SEC,
             fallback_shift_sec: 0,
         };
-        let windows = match self.compute_speech_windows_with(
-            &job.pcm,
-            job.vad_model_path.as_deref(),
-            job.cpu_threads,
-            &job.cancel_token,
-            &vad_cfg,
-        ) {
-            Ok(w) => w,
-            Err(MeetupError::Cancelled) => {
-                let _ = job.channel.send(TranscribeEvent::Cancelled {
-                    project_id: job.project_id,
-                });
-                return;
-            }
-            Err(err) => {
-                tracing::warn!("VAD failed, falling back to fixed windows: {err}");
-                build_fallback_windows(
-                    &job.pcm,
-                    vad_cfg.fallback_chunk_sec,
-                    vad_cfg.fallback_shift_sec,
-                )
-            }
-        };
-
-        // 3. Optional local speaker diarization (Sortformer / Nemotron 3 Diarization GGUF).
-        let speaker_intervals = if job.diarization_enabled {
-            match self.run_diarization(
+        Ok(
+            match self.compute_speech_windows_with(
                 &job.pcm,
-                job.diarize_model_path.as_deref(),
+                job.vad_model_path.as_deref(),
                 job.cpu_threads,
                 &job.cancel_token,
-                &resolved,
-                &active_device_label,
-                &job.channel,
+                &vad_cfg,
             ) {
-                Ok(intervals) => intervals,
-                Err(MeetupError::Cancelled) => {
-                    let _ = job.channel.send(TranscribeEvent::Cancelled {
-                        project_id: job.project_id,
-                    });
-                    return;
-                }
+                Ok(w) => w,
+                Err(MeetupError::Cancelled) => return Err(MeetupError::Cancelled),
                 Err(err) => {
-                    tracing::warn!("Diarization skipped due to error: {err}");
-                    let _ = job.channel.send(TranscribeEvent::Stage {
-                        stage: "transcribing".to_string(),
-                        device_label: active_device_label.clone(),
-                        notice: Some(format!("разделение спикеров пропущено: {err}")),
-                    });
-                    Vec::new()
+                    tracing::warn!("VAD failed, falling back to fixed windows: {err}");
+                    build_fallback_windows(
+                        &job.pcm,
+                        vad_cfg.fallback_chunk_sec,
+                        vad_cfg.fallback_shift_sec,
+                    )
                 }
-            }
-        } else {
-            Vec::new()
-        };
+            },
+        )
+    }
 
+    fn primary_segments(
+        job: &TranscribeJob,
+        asr_model: &Model,
+        windows: &[(usize, usize)],
+        speaker_intervals: &[SpeakerInterval],
+        active_device_label: &str,
+    ) -> AppResult<Vec<DialogueSegment>> {
         // 4. Two-stage meetup vocabulary pipeline + pass execution.
-        let _ = job.channel.send(TranscribeEvent::Stage {
-            stage: "transcribing".to_string(),
-            device_label: active_device_label.clone(),
-            notice: None,
-        });
+        deliver(
+            &job.channel,
+            TranscribeEvent::Stage {
+                stage: "transcribing".to_string(),
+                device_label: active_device_label.to_owned(),
+                notice: None,
+            },
+        );
 
         let asr_params = AsrPassParams {
+            window_failure: WindowFailure::KeepPrimarySegments,
             language: &job.language,
             decode_mode: job.decode_mode,
             cpu_threads: job.cpu_threads,
@@ -587,405 +660,36 @@ impl InferenceWorker {
             prefer_verbatim: false,
         };
 
-        let all_segments = match run_asr_pass_on_windows(
-            &asr_model,
+        run_asr_pass_on_windows(
+            asr_model,
             &job.pcm,
-            &windows,
-            &speaker_intervals,
+            windows,
+            speaker_intervals,
             &asr_params,
             &job.cancel_token,
             AsrCallbacks {
                 on_batch: &mut |batch| {
-                    let _ = job.channel.send(TranscribeEvent::SegmentBatch {
-                        project_id: job.project_id.clone(),
-                        segments: batch.to_vec(),
-                    });
+                    deliver(
+                        &job.channel,
+                        TranscribeEvent::SegmentBatch {
+                            project_id: job.project_id.clone(),
+                            segments: batch.to_vec(),
+                        },
+                    );
                 },
                 on_progress: &mut |pct, xrt| {
-                    let _ = job.channel.send(TranscribeEvent::Progress {
-                        stage: "transcribing".to_string(),
-                        percent: pct,
-                        speed_xrt: Some(xrt),
-                        device_label: active_device_label.clone(),
-                    });
-                },
-            },
-        ) {
-            Ok(segs) => segs,
-            Err(MeetupError::Cancelled) => {
-                let _ = job.channel.send(TranscribeEvent::Cancelled {
-                    project_id: job.project_id,
-                });
-                if job.unload_vram_after_run {
-                    self.unload_all();
-                }
-                return;
-            }
-            Err(err) => {
-                let _ = job.channel.send(TranscribeEvent::Failed {
-                    project_id: job.project_id,
-                    message: err.to_string(),
-                });
-                return;
-            }
-        };
-
-        // Persist finalized transcript into SQLite + FTS5.
-        if let Err(err) = job
-            .storage
-            .save_project_segments(&job.project_id, &all_segments)
-        {
-            tracing::error!("failed to persist segments: {err}");
-            let _ = job.channel.send(TranscribeEvent::Failed {
-                project_id: job.project_id,
-                message: format!("не удалось сохранить расшифровку: {err}"),
-            });
-            if job.unload_vram_after_run {
-                self.unload_all();
-            }
-            return;
-        }
-
-        // Cache 16 kHz PCM & speaker intervals in worker memory for instant follow-up passes.
-        self.cached_audio = Some(CachedAudio {
-            project_id: job.project_id.clone(),
-            pcm: job.pcm,
-            speaker_intervals,
-        });
-
-        let total_elapsed = wall_start.elapsed().as_secs_f32().max(0.05);
-        let overall_xrt = audio_duration_sec / total_elapsed;
-
-        if job.unload_vram_after_run && resolved.backend != Backend::Cpu {
-            self.unload_all();
-        }
-
-        let _ = job.channel.send(TranscribeEvent::Completed {
-            project_id: job.project_id,
-            total_segments: all_segments.len(),
-            duration_ms: audio_duration_ms,
-            speed_xrt: overall_xrt,
-            device_label: active_device_label,
-        });
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn run_multipass_job(&mut self, job: MultiPassJob) {
-        let total_passes = 1 + job.extra_passes.clamp(1, MAX_EXTRA_PASSES);
-
-        // 1. Resolve 16 kHz audio buffer + consistent speaker intervals.
-        if let Some(fresh_pcm) = job.pcm {
-            let intervals = if let Some(ref existing) = self.cached_audio {
-                if existing.project_id == job.project_id && !existing.speaker_intervals.is_empty() {
-                    existing.speaker_intervals.clone()
-                } else {
-                    job.fallback_speaker_intervals
-                }
-            } else {
-                job.fallback_speaker_intervals
-            };
-            self.cached_audio = Some(CachedAudio {
-                project_id: job.project_id.clone(),
-                pcm: fresh_pcm,
-                speaker_intervals: intervals,
-            });
-        } else if self
-            .cached_audio
-            .as_ref()
-            .is_none_or(|c| c.project_id != job.project_id || c.pcm.is_empty())
-        {
-            let _ = job.channel.send(MultiPassEvent::Failed {
-                project_id: job.project_id,
-                message: "аудиопоток 16 кГц не найден в кэше и не был извлечён".to_string(),
-            });
-            return;
-        }
-
-        let (pcm_owned, speaker_intervals) = match self.cached_audio.as_ref() {
-            Some(c) if c.project_id == job.project_id => {
-                // Temporarily take ownership of cached_audio's PCM without cloning huge Vec<f32>,
-                // then put it back once passes finish!
-                let _ = c;
-                match self.cached_audio.take() {
-                    Some(taken) => (taken.pcm, taken.speaker_intervals),
-                    None => return,
-                }
-            }
-            _ => return,
-        };
-
-        let profiles = build_pass_profiles(
-            job.extra_passes,
-            job.base_vad_threshold,
-            job.base_vocab_boost,
-        );
-
-        let first_label = format!("прогон 2 из {total_passes}");
-        let (asr_model, resolved) = match self.load_asr_with_fallback(
-            &job.asr_model_path,
-            &job.device_preference,
-            job.cpu_threads,
-            |device_label, notice| {
-                let _ = job.channel.send(MultiPassEvent::Stage {
-                    project_id: job.project_id.clone(),
-                    pass_number: 2,
-                    total_passes,
-                    stage: "loading_model".to_string(),
-                    label: first_label.clone(),
-                    device_label: device_label.to_string(),
-                    notice,
-                });
-            },
-        ) {
-            Ok(pair) => pair,
-            Err(err) => {
-                self.cached_audio = Some(CachedAudio {
-                    project_id: job.project_id.clone(),
-                    pcm: pcm_owned,
-                    speaker_intervals,
-                });
-                let _ = job.channel.send(MultiPassEvent::Failed {
-                    project_id: job.project_id,
-                    message: err.to_string(),
-                });
-                return;
-            }
-        };
-
-        let active_device_label = format_active_device_label(&asr_model, &resolved);
-        let supports_whisper_ext = asr_model.arch().eq_ignore_ascii_case("whisper")
-            || asr_model.supports(Feature::TemperatureFallback);
-
-        // Remove stale passes above the newly requested pass count.
-        let _ = job
-            .storage
-            .clear_transcript_passes_above(&job.project_id, i32::from(total_passes));
-
-        for profile in &profiles {
-            if job.cancel_token.is_cancelled() {
-                self.cached_audio = Some(CachedAudio {
-                    project_id: job.project_id.clone(),
-                    pcm: pcm_owned,
-                    speaker_intervals,
-                });
-                let _ = job.channel.send(MultiPassEvent::Cancelled {
-                    project_id: job.project_id,
-                });
-                if job.unload_vram_after_run && resolved.backend != Backend::Cpu {
-                    self.unload_all();
-                }
-                return;
-            }
-
-            let pass_title = format!(
-                "прогон {} из {total_passes}: {}",
-                profile.pass_number, profile.label
-            );
-
-            let _ = job.channel.send(MultiPassEvent::Stage {
-                project_id: job.project_id.clone(),
-                pass_number: profile.pass_number,
-                total_passes,
-                stage: "transcribing".to_string(),
-                label: pass_title.clone(),
-                device_label: active_device_label.clone(),
-                notice: None,
-            });
-
-            let vad_cfg = VadWindowConfig {
-                threshold: profile.vad_threshold,
-                min_speech_ms: profile.vad_min_speech_ms,
-                min_silence_ms: profile.vad_min_silence_ms,
-                speech_pad_ms: profile.vad_speech_pad_ms,
-                max_speech_ms: profile.vad_max_speech_ms,
-                fallback_chunk_sec: profile.fallback_chunk_sec,
-                fallback_shift_sec: profile.fallback_shift_sec,
-            };
-
-            let windows = match self.compute_speech_windows_with(
-                &pcm_owned,
-                job.vad_model_path.as_deref(),
-                job.cpu_threads,
-                &job.cancel_token,
-                &vad_cfg,
-            ) {
-                Ok(w) => w,
-                Err(MeetupError::Cancelled) => {
-                    self.cached_audio = Some(CachedAudio {
-                        project_id: job.project_id.clone(),
-                        pcm: pcm_owned,
-                        speaker_intervals,
-                    });
-                    let _ = job.channel.send(MultiPassEvent::Cancelled {
-                        project_id: job.project_id,
-                    });
-                    return;
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        "Pass {} VAD failed, using shifted fallback windows: {err}",
-                        profile.pass_number
-                    );
-                    build_fallback_windows(
-                        &pcm_owned,
-                        vad_cfg.fallback_chunk_sec,
-                        vad_cfg.fallback_shift_sec,
-                    )
-                }
-            };
-
-            let whisper_ext = supports_whisper_ext.then(|| WhisperRunOptions {
-                temperature: Some(profile.whisper_temperature),
-                temperature_inc: Some(profile.whisper_temperature_inc),
-                no_speech_thold: Some(profile.whisper_no_speech_thold),
-                logprob_thold: Some(profile.whisper_logprob_thold),
-                ..WhisperRunOptions::default()
-            });
-
-            let asr_params = AsrPassParams {
-                language: &job.language,
-                decode_mode: profile.decode_mode,
-                cpu_threads: job.cpu_threads,
-                speaker_count_hint: job.speaker_count_hint,
-                vocab_entries: &job.vocab_entries,
-                vocab_boost_strength: profile.vocab_boost_strength,
-                whisper_ext,
-                prefer_verbatim: profile.prefer_verbatim,
-            };
-
-            let pass_segments = match run_asr_pass_on_windows(
-                &asr_model,
-                &pcm_owned,
-                &windows,
-                &speaker_intervals,
-                &asr_params,
-                &job.cancel_token,
-                AsrCallbacks {
-                    on_batch: &mut |_batch| {},
-                    on_progress: &mut |pct, xrt| {
-                        let _ = job.channel.send(MultiPassEvent::Progress {
-                            project_id: job.project_id.clone(),
-                            pass_number: profile.pass_number,
-                            total_passes,
+                    deliver(
+                        &job.channel,
+                        TranscribeEvent::Progress {
+                            stage: "transcribing".to_string(),
                             percent: pct,
                             speed_xrt: Some(xrt),
-                            label: pass_title.clone(),
-                            device_label: active_device_label.clone(),
-                        });
-                    },
+                            device_label: active_device_label.to_owned(),
+                        },
+                    );
                 },
-            ) {
-                Ok(segs) => segs,
-                Err(MeetupError::Cancelled) => {
-                    self.cached_audio = Some(CachedAudio {
-                        project_id: job.project_id.clone(),
-                        pcm: pcm_owned,
-                        speaker_intervals,
-                    });
-                    let _ = job.channel.send(MultiPassEvent::Cancelled {
-                        project_id: job.project_id,
-                    });
-                    if job.unload_vram_after_run && resolved.backend != Backend::Cpu {
-                        self.unload_all();
-                    }
-                    return;
-                }
-                Err(err) => {
-                    self.cached_audio = Some(CachedAudio {
-                        project_id: job.project_id.clone(),
-                        pcm: pcm_owned,
-                        speaker_intervals,
-                    });
-                    let _ = job.channel.send(MultiPassEvent::Failed {
-                        project_id: job.project_id,
-                        message: err.to_string(),
-                    });
-                    return;
-                }
-            };
-
-            match job.storage.save_transcript_pass(
-                &job.project_id,
-                i32::from(profile.pass_number),
-                &profile.label,
-                &profile.params_summary,
-                &pass_segments,
-            ) {
-                Ok(saved_pass) => {
-                    let _ = job.channel.send(MultiPassEvent::PassCompleted {
-                        project_id: job.project_id.clone(),
-                        pass: saved_pass,
-                    });
-                }
-                Err(err) => {
-                    self.cached_audio = Some(CachedAudio {
-                        project_id: job.project_id.clone(),
-                        pcm: pcm_owned,
-                        speaker_intervals,
-                    });
-                    let _ = job.channel.send(MultiPassEvent::Failed {
-                        project_id: job.project_id,
-                        message: format!(
-                            "ошибка сохранения прогона {}: {err}",
-                            profile.pass_number
-                        ),
-                    });
-                    return;
-                }
-            }
-        }
-
-        // Restore cached PCM & speaker intervals in worker memory.
-        self.cached_audio = Some(CachedAudio {
-            project_id: job.project_id.clone(),
-            pcm: pcm_owned,
-            speaker_intervals,
-        });
-
-        if job.unload_vram_after_run && resolved.backend != Backend::Cpu {
-            self.unload_all();
-        }
-
-        // Generate and persist unified `<meetup_name>.multipass.md` bundle in project storage.
-        let bundle_path = match job.storage.get_project(&job.project_id) {
-            Ok(Some(detail)) => {
-                match write_multipass_bundle(
-                    &job.storage.bundles_dir(),
-                    &detail,
-                    &detail.passes,
-                    &job.vocab_entries,
-                ) {
-                    Ok(path) => path.to_string_lossy().into_owned(),
-                    Err(err) => {
-                        let _ = job.channel.send(MultiPassEvent::Failed {
-                            project_id: job.project_id,
-                            message: format!("не удалось сохранить файл прогонов: {err}"),
-                        });
-                        return;
-                    }
-                }
-            }
-            Ok(None) => {
-                let _ = job.channel.send(MultiPassEvent::Failed {
-                    project_id: job.project_id,
-                    message: "проект не найден".to_string(),
-                });
-                return;
-            }
-            Err(err) => {
-                let _ = job.channel.send(MultiPassEvent::Failed {
-                    project_id: job.project_id,
-                    message: err.to_string(),
-                });
-                return;
-            }
-        };
-
-        let _ = job.channel.send(MultiPassEvent::Completed {
-            project_id: job.project_id,
-            total_passes,
-            bundle_path,
-        });
+            },
+        )
     }
 
     fn load_asr_with_fallback<F>(
@@ -993,19 +697,37 @@ impl InferenceWorker {
         asr_model_path: &Path,
         device_preference: &DevicePreference,
         cpu_threads: u32,
+        reuse_fallback: bool,
         mut on_stage: F,
     ) -> AppResult<(Model, ResolvedCompute)>
     where
         F: FnMut(&str, Option<String>),
     {
+        if let (Some(model), Some((preference, threads, route))) = (&self.asr, &self.asr_route) {
+            let can_reuse = route.backend != Backend::Cpu
+                || *device_preference == DevicePreference::Cpu
+                || reuse_fallback;
+            if can_reuse
+                && model.path == asr_model_path
+                && preference == device_preference
+                && *threads == cpu_threads
+            {
+                on_stage(&route.device_label, route.fallback_notice.clone());
+                // Both owned handles refer to the same native weights; inference also needs mutable access to the worker for VAD.
+                return Ok((model.model.clone(), route.clone()));
+            }
+        }
+        // Query free VRAM only after dropping the previous ASR allocation.
+        self.asr = None;
+        self.asr_route = None;
         let model_bytes = std::fs::metadata(asr_model_path).map_or(0, |m| m.len());
         let hw = hardware::discover_hardware();
         let mut resolved = hardware::select_compute_device(device_preference, model_bytes, &hw);
 
         on_stage(&resolved.device_label, resolved.fallback_notice.clone());
 
-        match self.ensure_model(ModelSlot::Asr, asr_model_path, &resolved) {
-            Ok(model) => Ok((model, resolved)),
+        let model = match self.ensure_model(ModelSlot::Asr, asr_model_path, &resolved) {
+            Ok(model) => model,
             Err(gpu_err) if resolved.backend != Backend::Cpu => {
                 tracing::warn!("GPU model load failed, falling back to CPU: {gpu_err}");
                 let fallback_notice =
@@ -1018,11 +740,12 @@ impl InferenceWorker {
                     fallback_notice: fallback_notice.clone(),
                 };
                 on_stage(&resolved.device_label, fallback_notice);
-                let model = self.ensure_model(ModelSlot::Asr, asr_model_path, &resolved)?;
-                Ok((model, resolved))
+                self.ensure_model(ModelSlot::Asr, asr_model_path, &resolved)?
             }
-            Err(err) => Err(err),
-        }
+            Err(err) => return Err(err),
+        };
+        self.asr_route = Some((device_preference.clone(), cpu_threads, resolved.clone()));
+        Ok((model, resolved))
     }
 
     fn compute_speech_windows_with(
@@ -1121,35 +844,37 @@ impl InferenceWorker {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_diarization(
         &mut self,
-        pcm: &[f32],
-        diarize_model_path: Option<&Path>,
-        cpu_threads: u32,
-        cancel_token: &NativeCancelToken,
+        job: &TranscribeJob,
         resolved: &ResolvedCompute,
         device_label: &str,
-        channel: &Channel<TranscribeEvent>,
     ) -> AppResult<Vec<SpeakerInterval>> {
-        let Some(diar_path) = diarize_model_path else {
+        let Some(diar_path) = job.diarize_model_path.as_deref() else {
             return Ok(Vec::new());
         };
+        let channel = &job.channel;
         if !diar_path.is_file() {
             return Ok(Vec::new());
         }
 
-        let _ = channel.send(TranscribeEvent::Stage {
-            stage: "diarizing".to_string(),
-            device_label: device_label.to_string(),
-            notice: None,
-        });
-        let _ = channel.send(TranscribeEvent::Progress {
-            stage: "diarizing".to_string(),
-            percent: 15.0,
-            speed_xrt: None,
-            device_label: device_label.to_string(),
-        });
+        deliver(
+            channel,
+            TranscribeEvent::Stage {
+                stage: "diarizing".to_string(),
+                device_label: device_label.to_string(),
+                notice: None,
+            },
+        );
+        deliver(
+            channel,
+            TranscribeEvent::Progress {
+                stage: "diarizing".to_string(),
+                percent: 15.0,
+                speed_xrt: None,
+                device_label: device_label.to_string(),
+            },
+        );
 
         let diar_model = match self.ensure_model(ModelSlot::Diarize, diar_path, resolved) {
             Ok(m) => m,
@@ -1172,14 +897,14 @@ impl InferenceWorker {
             ));
         }
 
-        let n_threads = i32::try_from(cpu_threads.clamp(1, 32)).unwrap_or(4);
+        let n_threads = i32::try_from(job.cpu_threads.clamp(1, 32)).unwrap_or(4);
         let mut diar_session = diar_model
             .diarize_session_with(&DiarizeSessionOptions { n_threads })
             .map_err(|e| MeetupError::Engine(format!("сессия диаризации: {e}")))?;
-        diar_session.set_cancel_token(cancel_token);
+        diar_session.set_cancel_token(&job.cancel_token);
 
         let raw_segments = diar_session
-            .run(pcm, &DiarizeOptions::default())
+            .run(&job.pcm, &DiarizeOptions::default())
             .map_err(|e| {
                 if matches!(e, transcribe_cpp::Error::Aborted { .. }) {
                     MeetupError::Cancelled
@@ -1268,7 +993,13 @@ struct VadWindowConfig {
     fallback_shift_sec: usize,
 }
 
+enum WindowFailure {
+    KeepPrimarySegments,
+    AbortAdditionalPass,
+}
+
 struct AsrPassParams<'a> {
+    window_failure: WindowFailure,
     language: &'a str,
     decode_mode: DecodeMode,
     cpu_threads: u32,
@@ -1341,7 +1072,9 @@ fn run_asr_pass_on_windows(
             return Err(MeetupError::Cancelled);
         }
 
-        let slice = &pcm[start_sample..end_sample];
+        let slice = pcm.get(start_sample..end_sample).ok_or_else(|| {
+            MeetupError::Engine("границы окна выходят за пределы аудиопотока".into())
+        })?;
         if slice.len() < 160 {
             continue;
         }
@@ -1353,6 +1086,11 @@ fn run_asr_pass_on_windows(
                 return Err(MeetupError::Cancelled);
             }
             Err(err) => {
+                if matches!(params.window_failure, WindowFailure::AbortAdditionalPass) {
+                    return Err(MeetupError::Engine(format!(
+                        "ошибка распознавания окна {offset_ms} мс: {err}"
+                    )));
+                }
                 tracing::warn!("ASR window error at {offset_ms}ms: {err}");
                 continue;
             }
@@ -1369,12 +1107,10 @@ fn run_asr_pass_on_windows(
         }
 
         processed_samples = processed_samples.saturating_add(slice.len());
-        #[allow(clippy::cast_precision_loss)]
-        let pct =
-            ((processed_samples as f32) / (total_window_samples as f32) * 100.0).clamp(0.0, 99.5);
+        let processed_sec = sample_duration(processed_samples).as_secs_f32();
+        let pct = (processed_sec / sample_duration(total_window_samples).as_secs_f32() * 100.0)
+            .clamp(0.0, 99.5);
         let elapsed_sec = inference_start.elapsed().as_secs_f32().max(0.05);
-        #[allow(clippy::cast_precision_loss)]
-        let processed_sec = (processed_samples as f32) / (TARGET_SAMPLE_RATE as f32);
         let xrt = processed_sec / elapsed_sec;
 
         on_progress(pct, xrt);
@@ -1510,26 +1246,33 @@ fn build_fallback_windows(pcm: &[f32], chunk_sec: usize, shift_sec: usize) -> Ve
     windows
 }
 
+fn sample_duration(samples: usize) -> std::time::Duration {
+    // At 16 kHz every sample is exactly 62,500 ns. Split whole seconds first to avoid overflow.
+    let samples = u64::try_from(samples).unwrap_or(u64::MAX);
+    let rate = u64::from(TARGET_SAMPLE_RATE);
+    let seconds = std::time::Duration::from_secs(samples / rate);
+    seconds + std::time::Duration::from_nanos((samples % rate) * 1_000_000_000 / rate)
+}
+
 fn find_quietest_split(pcm: &[f32], lo: usize, hi: usize) -> usize {
     const FRAME: usize = 640; // 40 ms at 16 kHz
-    if hi <= lo + FRAME {
+    let Some(region) = pcm.get(lo..hi) else {
+        return hi.min(pcm.len());
+    };
+    if region.len() <= FRAME {
         return hi;
     }
-
-    let mut best_pos = (lo + hi) / 2;
-    let mut best_energy = f32::MAX;
-    let mut cursor = lo;
-
-    while cursor + FRAME <= hi {
-        let energy: f32 = pcm[cursor..cursor + FRAME].iter().map(|s| s * s).sum();
-        if energy < best_energy {
-            best_energy = energy;
-            best_pos = cursor + FRAME / 2;
-        }
-        cursor += FRAME;
-    }
-
-    best_pos
+    let (frames, _) = region.as_chunks::<FRAME>();
+    frames
+        .iter()
+        .enumerate()
+        .map(|(index, frame)| (index, frame.iter().map(|s| s * s).sum::<f32>()))
+        .filter(|(_, energy)| energy.is_finite())
+        .min_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map_or_else(
+            || lo + region.len() / 2,
+            |(index, _)| lo + index * FRAME + FRAME / 2,
+        )
 }
 
 #[cfg(test)]
@@ -1537,31 +1280,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fallback_windowing_snaps_to_silence() {
-        // 35 seconds of tone with a silent gap at 24.5s..25.0s
-        let sr = TARGET_SAMPLE_RATE as usize;
-        let mut pcm = vec![0.5_f32; sr * 35];
-        for s in &mut pcm[(sr * 24 + sr / 2)..(sr * 25)] {
-            *s = 0.0;
-        }
-        let windows = build_fallback_windows(&pcm, FALLBACK_CHUNK_SEC, 0);
-        assert_eq!(windows.len(), 2);
-        let split = windows[0].1;
-        assert!(split >= sr * 24 + sr / 2 && split <= sr * 25);
+    fn cached_audio_needs_both_project_and_source() {
+        let audio = CachedAudio {
+            project_id: "A".into(),
+            media_path: "original.wav".into(),
+            pcm: vec![0.0],
+            speaker_intervals: vec![],
+        };
+        assert!(audio.matches("A", "original.wav"));
+        assert!(!audio.matches("A", "replacement.wav"));
+        assert!(!audio.matches("B", "original.wav"));
     }
 
     #[test]
-    fn pass_profiles_are_deterministic_and_complementary() {
+    fn fallback_windowing_snaps_to_silence() -> Result<(), Box<dyn std::error::Error>> {
+        // 35 seconds of tone with a silent gap at 24.5s..25.0s
+        let sr = TARGET_SAMPLE_RATE as usize;
+        let mut pcm = vec![0.5_f32; sr * 35];
+        pcm.get_mut((sr * 24 + sr / 2)..(sr * 25))
+            .ok_or("missing fixture range")?
+            .fill(0.0);
+        let windows = build_fallback_windows(&pcm, FALLBACK_CHUNK_SEC, 0);
+        assert_eq!(windows.len(), 2);
+        let split = windows.first().ok_or("no windows")?.1;
+        assert!(split >= sr * 24 + sr / 2 && split <= sr * 25);
+        Ok(())
+    }
+
+    #[test]
+    fn pass_profiles_are_deterministic_and_complementary() -> Result<(), Box<dyn std::error::Error>>
+    {
         let profiles = build_pass_profiles(5, 0.48, 0.65);
-        assert_eq!(profiles.len(), 5);
-        assert_eq!(profiles[0].pass_number, 2);
-        assert_eq!(profiles[4].pass_number, 6);
-        assert_eq!(profiles[0].decode_mode, DecodeMode::BeamSearch);
-        assert!(profiles[0].vocab_boost_strength > 0.65);
-        assert!(profiles[1].vad_threshold < profiles[0].vad_threshold);
-        assert_ne!(
-            profiles[1].fallback_chunk_sec,
-            profiles[2].fallback_chunk_sec
-        );
+        let [first, second, third, _, last] = profiles.as_slice() else {
+            return Err("expected exactly five profiles".into());
+        };
+        assert_eq!(first.pass_number, 2);
+        assert_eq!(last.pass_number, 6);
+        assert_eq!(first.decode_mode, DecodeMode::BeamSearch);
+        assert!(first.vocab_boost_strength > 0.65);
+        assert!(second.vad_threshold < first.vad_threshold);
+        assert_ne!(second.fallback_chunk_sec, third.fallback_chunk_sec);
+        Ok(())
     }
 }

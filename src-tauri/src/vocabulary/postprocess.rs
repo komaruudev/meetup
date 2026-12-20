@@ -1,5 +1,6 @@
 use crate::diarization::TimedWord;
 use crate::vocabulary::VocabEntry;
+use num_traits::ToPrimitive;
 
 /// Pre-indexed pattern for fast, allocation-conscious stage-2 fuzzy & cross-script matching.
 #[derive(Debug, Clone)]
@@ -78,27 +79,23 @@ impl VocabPostProcessor {
         }
 
         let mut out = Vec::with_capacity(words.len());
-        let mut idx = 0_usize;
+        let mut remaining = words;
 
         // Higher boost strength relaxes fuzzy threshold slightly while staying conservative
         // against false positives on short everyday words.
-        let min_similarity = 0.88 - (self.strength * 0.10); // 0.78..=0.88
+        let min_similarity = self.strength.mul_add(-0.10, 0.88); // 0.78..=0.88
 
-        while idx < words.len() {
-            let mut matched: Option<(usize, &str)> = None;
-            let max_span = self.max_ngram.min(words.len() - idx);
-
-            'span: for span in (1..=max_span).rev() {
-                if let Some(canonical) = self.match_window(&words[idx..idx + span], min_similarity)
-                {
-                    matched = Some((span, canonical));
-                    break 'span;
-                }
-            }
-
-            if let Some((span, canonical)) = matched {
-                let first = &words[idx];
-                let last = &words[idx + span - 1];
+        while let Some((first, rest)) = remaining.split_first() {
+            let max_span = self.max_ngram.min(remaining.len());
+            let matched = (1..=max_span).rev().find_map(|span| {
+                let (window, tail) = remaining.split_at_checked(span)?;
+                Some((
+                    window.last()?,
+                    tail,
+                    self.match_window(window, min_similarity)?,
+                ))
+            });
+            if let Some((last, tail, canonical)) = matched {
                 let (lead_punct, _, _) = split_punctuation(&first.text);
                 let (_, _, trail_punct) = split_punctuation(&last.text);
 
@@ -114,10 +111,10 @@ impl VocabPostProcessor {
                     end_ms: last.end_ms,
                     speaker_id: first.speaker_id,
                 });
-                idx += span;
+                remaining = tail;
             } else {
-                out.push(words[idx].clone());
-                idx += 1;
+                out.push(first.clone());
+                remaining = rest;
             }
         }
 
@@ -185,13 +182,17 @@ impl VocabPostProcessor {
             }
 
             // 3. Fast trigram Jaccard pre-filter before edit distance.
-            let jaccard = trigram_jaccard(&query_trigrams, &pat.trigrams);
+            let Some(jaccard) = trigram_jaccard(&query_trigrams, &pat.trigrams) else {
+                continue;
+            };
             if jaccard < 0.25 {
                 continue;
             }
 
-            let sim = normalized_similarity(&phonetic, &pat.phonetic_latin);
-            let combined = (sim * 0.78) + (jaccard * 0.22);
+            let Some(sim) = normalized_similarity(&phonetic, &pat.phonetic_latin) else {
+                continue;
+            };
+            let combined = sim.mul_add(0.78, jaccard * 0.22);
             if combined >= min_similarity && combined > best_score {
                 best_score = combined;
                 best_canonical = Some(pat.canonical.as_str());
@@ -236,26 +237,14 @@ fn compile_single(canonical: &str, surface: &str, is_alias: bool) -> Option<Comp
 /// Separate leading and trailing punctuation so replacements never eat commas or periods.
 #[must_use]
 pub fn split_punctuation(word: &str) -> (&str, &str, &str) {
-    let start_idx = word
-        .char_indices()
-        .find(|(_, c)| c.is_alphanumeric())
-        .map_or(word.len(), |(i, _)| i);
-
-    let end_idx = word
-        .char_indices()
-        .rev()
-        .find(|(_, c)| c.is_alphanumeric())
-        .map_or(start_idx, |(i, c)| i + c.len_utf8());
-
-    if start_idx >= end_idx {
+    let mut chars = word.char_indices();
+    let Some((start, _)) = chars.find(|(_, ch)| ch.is_alphanumeric()) else {
         return (word, "", "");
-    }
-
-    (
-        &word[..start_idx],
-        &word[start_idx..end_idx],
-        &word[end_idx..],
-    )
+    };
+    let (leading, inner) = word.split_at(start);
+    let core = inner.trim_end_matches(|ch: char| !ch.is_alphanumeric());
+    let (_, trailing) = inner.split_at(core.len());
+    (leading, core, trailing)
 }
 
 fn normalize_word(core: &str) -> String {
@@ -334,71 +323,75 @@ pub fn to_phonetic_latin(input: &str) -> String {
 }
 
 fn build_trigrams(s: &str) -> Vec<[char; 3]> {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() < 3 {
+    let mut chars = s.chars();
+    let (Some(mut first), Some(mut second)) = (chars.next(), chars.next()) else {
         return Vec::new();
-    }
-    let mut grams = Vec::with_capacity(chars.len() - 2);
-    for w in chars.windows(3) {
-        grams.push([w[0], w[1], w[2]]);
+    };
+    let mut grams = Vec::with_capacity(chars.size_hint().0);
+    for third in chars {
+        grams.push([first, second, third]);
+        first = second;
+        second = third;
     }
     grams.sort_unstable();
     grams.dedup();
     grams
 }
 
-#[allow(clippy::cast_precision_loss)]
-fn trigram_jaccard(a: &[[char; 3]], b: &[[char; 3]]) -> f32 {
+// Both scores are normalized model inputs, not lengths used to address memory.
+fn trigram_jaccard(a: &[[char; 3]], b: &[[char; 3]]) -> Option<f32> {
     if a.is_empty() || b.is_empty() {
-        return 0.0;
+        return Some(0.0);
     }
-    let mut i = 0_usize;
-    let mut j = 0_usize;
-    let mut inter = 0_usize;
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
+    let mut left = a.iter().peekable();
+    let mut right = b.iter().peekable();
+    let mut common = 0_usize;
+    while let (Some(x), Some(y)) = (left.peek(), right.peek()) {
+        match x.cmp(y) {
             std::cmp::Ordering::Equal => {
-                inter += 1;
-                i += 1;
-                j += 1;
+                common += 1;
+                left.next();
+                right.next();
             }
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Less => {
+                left.next();
+            }
+            std::cmp::Ordering::Greater => {
+                right.next();
+            }
         }
     }
-    let union = a.len() + b.len() - inter;
-    if union == 0 {
-        0.0
-    } else {
-        inter as f32 / union as f32
-    }
+    let union = (a.len() - common) + b.len();
+    Some(common.to_f32()? / union.to_f32()?)
 }
 
-#[allow(clippy::cast_precision_loss)]
-fn normalized_similarity(a: &str, b: &str) -> f32 {
-    let a_chars: Vec<char> = a.chars().collect();
-    let b_chars: Vec<char> = b.chars().collect();
-    let max_len = a_chars.len().max(b_chars.len());
+fn normalized_similarity(a: &str, b: &str) -> Option<f32> {
+    // The phonetic skeleton contains ASCII exclusively; one byte equals one character.
+    let max_len = a.len().max(b.len());
     if max_len == 0 {
-        return 1.0;
+        return Some(1.0);
     }
-    let dist = levenshtein(&a_chars, &b_chars);
-    1.0 - (dist as f32 / max_len as f32)
+    let distance = levenshtein(a.as_bytes(), b.as_bytes());
+    Some(1.0 - distance.to_f32()? / max_len.to_f32()?)
 }
 
-fn levenshtein(a: &[char], b: &[char]) -> usize {
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    let mut curr = vec![0_usize; b.len() + 1];
-
-    for (i, &ca) in a.iter().enumerate() {
-        curr[0] = i + 1;
-        for (j, &cb) in b.iter().enumerate() {
-            let cost = usize::from(ca != cb);
-            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+fn levenshtein(a: &[u8], b: &[u8]) -> usize {
+    // Strip the always-known first column; update the remaining row in place.
+    let mut row: Vec<usize> = (1..=b.len()).collect();
+    let mut last = b.len();
+    for (i, &left) in a.iter().enumerate() {
+        let mut diagonal = i;
+        last = i + 1;
+        for (cell, &right) in row.iter_mut().zip(b) {
+            let above = *cell;
+            last = (above + 1)
+                .min(last + 1)
+                .min(diagonal + usize::from(left != right));
+            *cell = last;
+            diagonal = above;
         }
-        std::mem::swap(&mut prev, &mut curr);
     }
-    prev[b.len()]
+    last
 }
 
 #[cfg(test)]
@@ -416,7 +409,8 @@ mod tests {
     }
 
     #[test]
-    fn replaces_cyrillic_aliases_and_preserves_punctuation_and_timestamps() {
+    fn replaces_cyrillic_aliases_and_preserves_punctuation_and_timestamps(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let entries = parse_entries_from_text(
             "Kubernetes | кубернетес, кубер, к8с\n\
              borrow checker | борроу чекер\n\
@@ -435,27 +429,35 @@ mod tests {
         ];
 
         let fixed = pp.apply(&words);
-        assert_eq!(fixed.len(), 7);
-        assert_eq!(fixed[2].text, "Kubernetes,");
-        assert_eq!(fixed[2].start_ms, 500);
-        assert_eq!(fixed[2].end_ms, 1100);
+        let [_, _, kubernetes, _, borrow, _, clickhouse] = fixed.as_slice() else {
+            return Err("expected seven output words".into());
+        };
+        assert_eq!(kubernetes.text, "Kubernetes,");
+        assert_eq!(kubernetes.start_ms, 500);
+        assert_eq!(kubernetes.end_ms, 1100);
 
-        assert_eq!(fixed[4].text, "borrow checker");
-        assert_eq!(fixed[4].start_ms, 1200);
-        assert_eq!(fixed[4].end_ms, 2000);
+        assert_eq!(borrow.text, "borrow checker");
+        assert_eq!(borrow.start_ms, 1200);
+        assert_eq!(borrow.end_ms, 2000);
 
-        assert_eq!(fixed[6].text, "ClickHouse.");
-        assert_eq!(fixed[6].start_ms, 2100);
-        assert_eq!(fixed[6].end_ms, 2800);
+        assert_eq!(clickhouse.text, "ClickHouse.");
+        assert_eq!(clickhouse.start_ms, 2100);
+        assert_eq!(clickhouse.end_ms, 2800);
+        Ok(())
     }
 
     #[test]
-    fn cross_script_fuzzy_matches_even_without_explicit_alias() {
+    fn cross_script_fuzzy_matches_even_without_explicit_alias(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let entries = parse_entries_from_text("ClickHouse\nPrometheus");
         let pp = VocabPostProcessor::compile(&entries, 0.8);
         let words = vec![w("кликхауз", 100, 600), w("прометеус", 700, 1200)];
         let fixed = pp.apply(&words);
-        assert_eq!(fixed[0].text, "ClickHouse");
-        assert_eq!(fixed[1].text, "Prometheus");
+        let [clickhouse, prometheus] = fixed.as_slice() else {
+            return Err("expected two output words".into());
+        };
+        assert_eq!(clickhouse.text, "ClickHouse");
+        assert_eq!(prometheus.text, "Prometheus");
+        Ok(())
     }
 }

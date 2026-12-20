@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use num_traits::ToPrimitive;
 use serde::Serialize;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -210,15 +211,38 @@ async fn collect_probe_output(
         Ok(Ok((_, status))) => Ok((status, output)),
         other => {
             drop(pipe);
-            let _ = child.kill().await;
-            if let Ok(Err(error)) = other {
-                Err(MeetupError::Media(format!(
-                    "не удалось прочитать вывод ffprobe: {error}"
-                )))
+            let error = if let Ok(Err(error)) = other {
+                MeetupError::Media(format!("не удалось прочитать вывод ffprobe: {error}"))
             } else {
-                Err(MeetupError::Media("ffprobe не ответил вовремя".to_string()))
+                MeetupError::Media("ffprobe не ответил вовремя".to_string())
+            };
+            Err(terminate_after_error(&mut child, error).await)
+        }
+    }
+}
+
+/// Preserve the original cancellation/pipe error unless process cleanup also failed.
+async fn terminate_after_error(
+    child: &mut tokio::process::Child,
+    operation: MeetupError,
+) -> MeetupError {
+    let cleanup = async {
+        if child.try_wait()?.is_none() {
+            if let Err(error) = child.kill().await {
+                // A child may exit between try_wait and kill.
+                if child.try_wait()?.is_none() {
+                    return Err(error);
+                }
             }
         }
+        Ok(())
+    }
+    .await;
+    match cleanup {
+        Ok(()) => operation,
+        Err(error) => MeetupError::Media(format!(
+            "{operation}; не удалось завершить процесс: {error}"
+        )),
     }
 }
 
@@ -267,9 +291,10 @@ pub async fn probe_duration_ms(ffprobe_path: &str, media_path: impl AsRef<Path>)
         ));
     }
 
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let ms = (secs * 1000.0).round() as u64;
-    Ok(ms)
+    (secs * 1000.0)
+        .round()
+        .to_u64()
+        .ok_or_else(|| MeetupError::Media("длительность не помещается в миллисекунды".into()))
 }
 
 async fn with_ffmpeg_cancellation<T>(
@@ -283,20 +308,20 @@ async fn with_ffmpeg_cancellation<T>(
     }
 }
 
-async fn drain_ffmpeg_stderr<R: tokio::io::AsyncRead + Unpin>(mut stderr: Option<R>) -> String {
-    const MAX_DIAGNOSTIC_BYTES: usize = 16 * 1024;
-    let mut captured = Vec::with_capacity(MAX_DIAGNOSTIC_BYTES);
-    let mut bytes = [0_u8; 1024];
-    if let Some(ref mut pipe) = stderr {
-        while let Ok(count) = pipe.read(&mut bytes).await {
-            if count == 0 {
-                break;
-            }
-            let remaining = MAX_DIAGNOSTIC_BYTES - captured.len();
-            captured.extend_from_slice(&bytes[..count.min(remaining)]);
-        }
-    }
-    String::from_utf8_lossy(&captured).trim().to_string()
+async fn drain_ffmpeg_stderr<R: tokio::io::AsyncRead + Unpin>(
+    stderr: Option<R>,
+) -> AppResult<String> {
+    const MAX_DIAGNOSTIC_BYTES: u16 = 16 * 1024;
+    let Some(mut pipe) = stderr else {
+        return Ok(String::new());
+    };
+    let mut captured = Vec::with_capacity(usize::from(MAX_DIAGNOSTIC_BYTES));
+    (&mut pipe)
+        .take(u64::from(MAX_DIAGNOSTIC_BYTES))
+        .read_to_end(&mut captured)
+        .await?;
+    tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
+    Ok(String::from_utf8_lossy(&captured).trim().to_string())
 }
 
 /// Extract audio directly from any video/audio container into a pre-allocated 16 kHz mono `Vec<f32>`
@@ -360,18 +385,19 @@ where
     });
     let mut samples = Vec::with_capacity(initial_cap);
     let mut decoder = F32LeStreamDecoder::default();
-    let mut chunk = vec![0_u8; 64 * 1024];
+    let mut chunk = Vec::with_capacity(64 * 1024);
     let mut last_emit = Instant::now();
 
     // Poll both pipes together. Dropping either future on cancellation also drops its pipe.
     let extract = async {
         let read_audio = async {
             loop {
-                let read_len = stdout.read(&mut chunk).await?;
+                chunk.clear();
+                let read_len = stdout.read_buf(&mut chunk).await?;
                 if read_len == 0 {
                     break;
                 }
-                decoder.push_bytes(&chunk[..read_len], &mut samples);
+                decoder.push_bytes(&chunk, &mut samples);
                 if last_emit.elapsed() >= Duration::from_millis(100) {
                     let extracted_ms =
                         (samples.len() as u64) / u64::from(TARGET_SAMPLE_RATE / 1000);
@@ -381,15 +407,14 @@ where
             }
             Ok(child.wait().await?)
         };
-        tokio::try_join!(read_audio, async { Ok(drain_ffmpeg_stderr(stderr).await) })
+        tokio::try_join!(read_audio, drain_ffmpeg_stderr(stderr))
     };
 
     let (status, stderr_msg) = match with_ffmpeg_cancellation(cancel, extract).await {
         Ok(output) => output,
         Err(error) => {
             drop(stdout);
-            let _ = child.kill().await;
-            return Err(error);
+            return Err(terminate_after_error(&mut child, error).await);
         }
     };
 
@@ -423,35 +448,31 @@ struct F32LeStreamDecoder {
 
 impl F32LeStreamDecoder {
     fn push_bytes(&mut self, mut input: &[u8], out: &mut Vec<f32>) {
-        if self.tail_len > 0 {
-            let need = 4 - self.tail_len;
-            if input.len() < need {
-                self.tail[self.tail_len..self.tail_len + input.len()].copy_from_slice(input);
-                self.tail_len += input.len();
-                return;
+        if self.tail_len != 0 {
+            let mut available = input.iter();
+            for slot in self.tail.iter_mut().skip(self.tail_len) {
+                let Some(&byte) = available.next() else {
+                    return;
+                };
+                *slot = byte;
+                self.tail_len += 1;
             }
-            self.tail[self.tail_len..4].copy_from_slice(&input[..need]);
             out.push(sanitize_sample(f32::from_le_bytes(self.tail)));
-            self.tail_len = 0;
-            input = &input[need..];
+            input = available.as_slice();
         }
-
-        let mut chunks = input.chunks_exact(4);
-        for frame in &mut chunks {
-            let bytes = [frame[0], frame[1], frame[2], frame[3]];
-            out.push(sanitize_sample(f32::from_le_bytes(bytes)));
+        while let Some((frame, rest)) = input.split_first_chunk::<4>() {
+            out.push(sanitize_sample(f32::from_le_bytes(*frame)));
+            input = rest;
         }
-
-        let rem = chunks.remainder();
-        if !rem.is_empty() {
-            self.tail[..rem.len()].copy_from_slice(rem);
-            self.tail_len = rem.len();
+        for (slot, &byte) in self.tail.iter_mut().zip(input) {
+            *slot = byte;
         }
+        self.tail_len = input.len();
     }
 }
 
 #[inline]
-fn sanitize_sample(sample: f32) -> f32 {
+const fn sanitize_sample(sample: f32) -> f32 {
     if sample.is_finite() {
         sample.clamp(-1.0, 1.0)
     } else {
@@ -464,7 +485,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn f32le_decoder_handles_unaligned_chunk_boundaries() {
+    fn f32le_decoder_handles_unaligned_chunk_boundaries() -> Result<(), Box<dyn std::error::Error>>
+    {
         let expected = [0.25_f32, -0.5_f32, 0.75_f32, 0.0_f32, 1.0_f32];
         let mut raw = Vec::with_capacity(expected.len() * 4);
         for val in expected {
@@ -475,15 +497,19 @@ mod tests {
         let mut out = Vec::with_capacity(expected.len());
 
         // Split deliberately across awkward 3-byte, 2-byte, 5-byte boundaries.
-        decoder.push_bytes(&raw[0..3], &mut out);
-        decoder.push_bytes(&raw[3..5], &mut out);
-        decoder.push_bytes(&raw[5..10], &mut out);
-        decoder.push_bytes(&raw[10..], &mut out);
+        let mut rest = raw.as_slice();
+        for len in [3, 2, 5] {
+            let (chunk, tail) = rest.split_at_checked(len).ok_or("short PCM fixture")?;
+            decoder.push_bytes(chunk, &mut out);
+            rest = tail;
+        }
+        decoder.push_bytes(rest, &mut out);
 
         assert_eq!(out.len(), expected.len());
         for (a, b) in out.iter().zip(expected.iter()) {
             assert!((a - b).abs() < 1e-6);
         }
+        Ok(())
     }
 }
 
@@ -516,12 +542,13 @@ mod relink_tests {
     }
 
     #[tokio::test]
-    async fn stderr_drain_keeps_only_a_bounded_prefix() {
+    async fn stderr_drain_keeps_only_a_bounded_prefix() -> AppResult<()> {
         let data = vec![b'x'; 40 * 1024];
         let mut input = data.as_slice();
-        let captured = drain_ffmpeg_stderr(Some(&mut input)).await;
+        let captured = drain_ffmpeg_stderr(Some(&mut input)).await?;
         assert_eq!(captured.len(), 16 * 1024);
         assert_eq!(input, b"");
+        Ok(())
     }
 
     #[tokio::test]

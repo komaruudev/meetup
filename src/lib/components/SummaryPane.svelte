@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PassModelSelectors from "./PassModelSelectors.svelte";
   import { formatRelativeDate, pluralizePasses, pluralizeTerms } from "../format";
   import { findSummaryMatches, getMarkdownHeadings, getMarkdownSection, getSummaryChecklist, parseMarkdownBlocks, toggleSavedSummaryTask, type InlineToken, type SummaryTask } from "../markdown";
   import { appStore } from "../state.svelte";
@@ -152,7 +153,7 @@
 
   let canRunPasses = $derived(hasSegments && !appStore.pipeline.active);
   let waitingForTranscript = $derived(
-    appStore.pipeline.active && appStore.pipeline.mode === "transcribe" &&
+    appStore.pipeline.active && (appStore.pipeline.mode === "transcribe" || appStore.summaryIncludeExtraPasses) &&
     appStore.pipeline.projectId === activeProject?.summary.id,
   );
   let canSummarize = $derived(hasSegments && !waitingForTranscript && !appStore.summaryStreaming && !editingSavedSummary && !savingSummaryEdit && !savingTask);
@@ -270,6 +271,7 @@
               </button>
             </div>
 
+            <PassModelSelectors disabled={!canRunPasses} />
             <button
               type="button"
               disabled={!canRunPasses}

@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -139,6 +138,7 @@ pub fn normalize_base_url(raw: &str) -> AppResult<String> {
 }
 
 /// Attach `Authorization: Bearer <key>` ONLY when `api_key` has non-whitespace content.
+///
 /// When empty or whitespace, the `Authorization` header is omitted completely so local servers
 /// (`127.0.0.1`, `localhost`, Ollama, llama-server, LM Studio, vLLM) work without auth errors.
 pub fn apply_optional_auth(
@@ -203,16 +203,15 @@ pub async fn test_connection(
     let models_count = models.len();
 
     let requested = model_name.map(str::trim).filter(|m| !m.is_empty());
-    let message = if let Some(target) = requested {
-        if models.iter().any(|m| m.id == target) {
+    let message = match requested {
+        Some(target) if models.iter().any(|m| m.id == target) => {
             format!("подключено · модель «{target}» доступна (всего {models_count})")
-        } else {
+        }
+        Some(target) => {
             format!("подключено · найдено моделей: {models_count}, но «{target}» не в списке")
         }
-    } else if models_count == 0 {
-        "подключено · сервер ответил, список моделей пуст".to_string()
-    } else {
-        format!("подключено · доступно моделей: {models_count}")
+        None if models.is_empty() => "подключено · сервер ответил, список моделей пуст".to_string(),
+        None => format!("подключено · доступно моделей: {models_count}"),
     };
 
     Ok(ConnectionTestResult {
@@ -264,7 +263,8 @@ fn build_system_prompt(preset: &str, has_vocab: bool, use_multipass: bool) -> St
          Не выдумывай факты, числа, сроки или имена, которых нет в тексте.\n\n",
     );
 
-    let _ = writeln!(out, "{style_focus}\n");
+    out.push_str(style_focus);
+    out.push_str("\n\n");
 
     if has_vocab {
         out.push_str(
@@ -314,12 +314,11 @@ fn build_user_prompt(
     }
 
     let mut out = String::with_capacity(detail.segments.len() * 120 + 1024);
-    let _ = writeln!(out, "# Встреча: {}", detail.summary.title);
-    let _ = writeln!(
-        out,
-        "Длительность: {}",
-        format_short_time(detail.summary.duration_ms)
-    );
+    out.push_str("# Встреча: ");
+    out.push_str(&detail.summary.title);
+    out.push_str("\nДлительность: ");
+    out.push_str(&format_short_time(detail.summary.duration_ms));
+    out.push('\n');
 
     if !detail.speakers.is_empty() {
         out.push_str("Участники (спикеры): ");
@@ -340,21 +339,26 @@ fn build_user_prompt(
             if canonical.is_empty() {
                 continue;
             }
-            if entry.aliases.is_empty() {
-                let _ = writeln!(out, "- {canonical}");
-            } else {
-                let _ = writeln!(
-                    out,
-                    "- {canonical} (возможные искажения речи: {})",
-                    entry.aliases.join(", ")
-                );
+            out.push_str("- ");
+            out.push_str(canonical);
+            if let Some((first, rest)) = entry.aliases.split_first() {
+                out.push_str(" (возможные искажения речи: ");
+                out.push_str(first);
+                for alias in rest {
+                    out.push_str(", ");
+                    out.push_str(alias);
+                }
+                out.push(')');
             }
+            out.push('\n');
         }
         out.push('\n');
     }
 
     if let Some(extra) = custom_instructions.map(str::trim).filter(|s| !s.is_empty()) {
-        let _ = writeln!(out, "## Дополнительные инструкции пользователя\n{extra}\n");
+        out.push_str("## Дополнительные инструкции пользователя\n");
+        out.push_str(extra);
+        out.push_str("\n\n");
     }
 
     if use_multipass {
@@ -368,13 +372,13 @@ fn build_user_prompt(
         out.push_str("## Расшифровка встречи\n\n");
         for seg in &detail.segments {
             let label = speaker_label_for(seg.speaker_id, &speaker_names);
-            let _ = writeln!(
-                out,
-                "[{}] {}: {}",
-                format_short_time(seg.start_ms),
-                label,
-                seg.text
-            );
+            out.push('[');
+            out.push_str(&format_short_time(seg.start_ms));
+            out.push_str("] ");
+            out.push_str(&label);
+            out.push_str(": ");
+            out.push_str(&seg.text);
+            out.push('\n');
         }
     }
 
@@ -392,75 +396,87 @@ fn speaker_label_for<'a>(
     }
 }
 
+/// Inputs captured for one project summary, including its selected transcript passes.
+#[derive(Clone, Copy)]
+pub struct SummaryInput<'a> {
+    pub settings: &'a AiSettings,
+    pub detail: &'a ProjectDetail,
+    pub vocab: &'a [VocabEntry],
+    pub include_extra_passes: bool,
+    pub custom_instructions: Option<&'a str>,
+}
+
+impl SummaryInput<'_> {
+    fn request(&self, client: &reqwest::Client) -> AppResult<reqwest::RequestBuilder> {
+        let base = normalize_base_url(&self.settings.base_url)?;
+        let model_name = self.settings.model_name.trim();
+        if model_name.is_empty() {
+            return Err(MeetupError::InvalidInput(
+                "укажите или выберите модель AI в настройках".to_string(),
+            ));
+        }
+        if self.detail.segments.is_empty() {
+            return Err(MeetupError::InvalidInput(
+                "в проекте пока нет расшифровки для суммаризации".to_string(),
+            ));
+        }
+
+        let (system_prompt, user_prompt) = build_summarization_prompts(
+            self.detail,
+            &self.detail.passes,
+            self.vocab,
+            self.include_extra_passes,
+            &self.settings.system_prompt_preset,
+            self.custom_instructions,
+        );
+
+        let url = format!("{base}/chat/completions");
+        let temperature = if self.settings.temperature.is_finite() {
+            self.settings.temperature.clamp(0.0, 2.0)
+        } else {
+            0.25
+        };
+
+        let payload = json!({
+            "model": model_name,
+            "temperature": temperature,
+            "stream": true,
+            "messages": [
+                { "role": "system", "content": system_prompt },
+                { "role": "user", "content": user_prompt },
+            ]
+        });
+
+        let body_bytes = serde_json::to_vec(&payload)?;
+        Ok(apply_optional_auth(
+            client
+                .post(&url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body_bytes),
+            &self.settings.api_key,
+        ))
+    }
+}
+
 /// Stream a chat completion (`POST {base_url}/chat/completions`, `stream: true`), parse SSE `data:`
 /// chunks in real time, emit [`SummaryEvent`] deltas, and persist the final summary to SQLite.
 ///
 /// # Errors
 /// Returns [`MeetupError::Cancelled`] on cancellation or [`MeetupError::Ai`] on network/API errors.
-#[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_lines)]
 pub async fn summarize_project_streaming<F>(
     client: &reqwest::Client,
     storage: &Storage,
-    settings: &AiSettings,
-    detail: &ProjectDetail,
-    passes: &[TranscriptPass],
-    vocab: &[VocabEntry],
-    include_extra_passes: bool,
-    custom_instructions: Option<&str>,
+    input: SummaryInput<'_>,
     cancel: &CancellationToken,
     mut on_event: F,
 ) -> AppResult<ProjectSummaryRecord>
 where
     F: FnMut(SummaryEvent),
 {
-    let base = normalize_base_url(&settings.base_url)?;
+    let req = input.request(client)?;
+    let detail = input.detail;
+    let settings = input.settings;
     let model_name = settings.model_name.trim();
-    if model_name.is_empty() {
-        return Err(MeetupError::InvalidInput(
-            "укажите или выберите модель AI в настройках".to_string(),
-        ));
-    }
-    if detail.segments.is_empty() {
-        return Err(MeetupError::InvalidInput(
-            "в проекте пока нет расшифровки для суммаризации".to_string(),
-        ));
-    }
-
-    let (system_prompt, user_prompt) = build_summarization_prompts(
-        detail,
-        passes,
-        vocab,
-        include_extra_passes,
-        &settings.system_prompt_preset,
-        custom_instructions,
-    );
-
-    let url = format!("{base}/chat/completions");
-    let temperature = if settings.temperature.is_finite() {
-        settings.temperature.clamp(0.0, 2.0)
-    } else {
-        0.25
-    };
-
-    let payload = json!({
-        "model": model_name,
-        "temperature": temperature,
-        "stream": true,
-        "messages": [
-            { "role": "system", "content": system_prompt },
-            { "role": "user", "content": user_prompt },
-        ]
-    });
-
-    let body_bytes = serde_json::to_vec(&payload)?;
-    let req = apply_optional_auth(
-        client
-            .post(&url)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body_bytes),
-        &settings.api_key,
-    );
     let response = tokio::select! {
         () = cancel.cancelled() => {
             on_event(SummaryEvent::Cancelled {
@@ -469,7 +485,7 @@ where
             return Err(MeetupError::Cancelled);
         }
         res = req.send() => {
-            res.map_err(|e| MeetupError::Ai(format!("не удалось отправить запрос к {url}: {e}")))?
+            res.map_err(|e| MeetupError::Ai(format!("не удалось отправить запрос к серверу AI: {e}")))?
         }
     };
 
@@ -499,8 +515,9 @@ where
         project_id: detail.summary.id.clone(),
         model_name: model_name.to_string(),
         preset: settings.system_prompt_preset.clone(),
-        include_extra_passes: include_extra_passes && !passes.is_empty(),
-        custom_instructions: custom_instructions
+        include_extra_passes: input.include_extra_passes && !detail.passes.is_empty(),
+        custom_instructions: input
+            .custom_instructions
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
@@ -510,8 +527,7 @@ where
     };
 
     let store = storage.clone();
-    let record_to_save = record.clone();
-    let saved = tokio::task::spawn_blocking(move || store.save_project_summary(&record_to_save))
+    let saved = tokio::task::spawn_blocking(move || store.save_owned_project_summary(record))
         .await
         .map_err(|e| MeetupError::Ai(format!("ошибка сохранения резюме: {e}")))??;
 
@@ -566,14 +582,12 @@ where
         }
     }
 
-    for delta in sse_parser.finish()? {
-        if !delta.is_empty() {
-            content_md.push_str(&delta);
-            on_event(SummaryEvent::Delta {
-                project_id: project_id.to_string(),
-                chunk: delta,
-            });
-        }
+    if let Some(delta) = sse_parser.finish()?.filter(|text| !text.is_empty()) {
+        content_md.push_str(&delta);
+        on_event(SummaryEvent::Delta {
+            project_id: project_id.to_string(),
+            chunk: delta,
+        });
     }
 
     if cancel.is_cancelled() {
@@ -599,35 +613,43 @@ impl SseStreamParser {
     }
 
     fn push_bytes(&mut self, bytes: &[u8]) -> AppResult<Vec<String>> {
-        self.byte_buf.extend_from_slice(bytes);
         let mut out = Vec::new();
-
-        while let Some(pos) = self.byte_buf.iter().position(|&b| b == b'\n') {
-            let line_bytes: Vec<u8> = self.byte_buf.drain(..=pos).collect();
-            let line = String::from_utf8_lossy(&line_bytes);
-            if let Some(delta) = self.process_line(&line)? {
-                out.push(delta);
-            }
+        // Keep only an incomplete line between reads. Never decode a split UTF-8 character.
+        for part in bytes.split_inclusive(|&byte| byte == b'\n') {
             if self.done {
                 break;
             }
+            if !part.ends_with(b"\n") {
+                self.byte_buf.extend_from_slice(part);
+                continue;
+            }
+            let delta = if self.byte_buf.is_empty() {
+                Self::process_line(&mut self.done, &String::from_utf8_lossy(part))?
+            } else {
+                self.byte_buf.extend_from_slice(part);
+                let line = String::from_utf8_lossy(&self.byte_buf);
+                let delta = Self::process_line(&mut self.done, &line)?;
+                self.byte_buf.clear();
+                delta
+            };
+            if let Some(delta) = delta {
+                out.push(delta);
+            }
         }
-
         Ok(out)
     }
 
-    fn finish(&mut self) -> AppResult<Vec<String>> {
+    fn finish(&mut self) -> AppResult<Option<String>> {
         if self.done || self.byte_buf.is_empty() {
-            self.byte_buf.clear();
-            return Ok(Vec::new());
+            return Ok(None);
         }
-        let tail = std::mem::take(&mut self.byte_buf);
-        let line = String::from_utf8_lossy(&tail);
-        let res = self.process_line(&line)?;
-        Ok(res.into_iter().collect())
+        let line = String::from_utf8_lossy(&self.byte_buf);
+        let result = Self::process_line(&mut self.done, &line);
+        self.byte_buf.clear();
+        result
     }
 
-    fn process_line(&mut self, raw_line: &str) -> AppResult<Option<String>> {
+    fn process_line(done: &mut bool, raw_line: &str) -> AppResult<Option<String>> {
         let line = raw_line.trim_end_matches(['\r', '\n']).trim();
         if line.is_empty() || line.starts_with(':') {
             return Ok(None);
@@ -641,7 +663,7 @@ impl SseStreamParser {
             return Ok(None);
         }
         if payload == "[DONE]" {
-            self.done = true;
+            *done = true;
             return Ok(None);
         }
 
@@ -732,14 +754,20 @@ fn parse_models_payload(body: &str) -> AppResult<Vec<AiModelInfo>> {
 
 async fn read_bounded_text(response: reqwest::Response) -> String {
     let mut stream = response.bytes_stream();
-    let mut buf = Vec::new();
-    while let Some(Ok(chunk)) = stream.next().await {
-        let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(buf.len());
-        if remaining == 0 {
+    let mut buf = Vec::with_capacity(MAX_ERROR_BODY_BYTES);
+    while buf.len() < MAX_ERROR_BODY_BYTES {
+        let Some(result) = stream.next().await else {
             break;
+        };
+        match result {
+            Ok(chunk) => buf.extend(chunk.iter().take(MAX_ERROR_BODY_BYTES - buf.len())),
+            Err(error) => {
+                return format!(
+                    "{} (не удалось дочитать ответ: {error})",
+                    String::from_utf8_lossy(&buf)
+                );
+            }
         }
-        let take = chunk.len().min(remaining);
-        buf.extend_from_slice(&chunk[..take]);
     }
     String::from_utf8_lossy(&buf).into_owned()
 }
@@ -817,10 +845,12 @@ mod tests {
     fn parses_openai_and_local_models_payloads() -> Result<(), Box<dyn std::error::Error>> {
         let json = r#"{"object":"list","data":[{"id":"qwen2.5:14b","owned_by":"ollama"},{"id":"llama3.1:8b"}]}"#;
         let models = parse_models_payload(json)?;
-        assert_eq!(models.len(), 2);
-        assert_eq!(models[0].id, "llama3.1:8b");
-        assert_eq!(models[1].id, "qwen2.5:14b");
-        assert_eq!(models[1].owned_by.as_deref(), Some("ollama"));
+        let [first, second] = models.as_slice() else {
+            return Err("expected exactly two model records".into());
+        };
+        assert_eq!(first.id, "llama3.1:8b");
+        assert_eq!(second.id, "qwen2.5:14b");
+        assert_eq!(second.owned_by.as_deref(), Some("ollama"));
         Ok(())
     }
 
@@ -841,11 +871,32 @@ mod tests {
                 collected.push_str(&delta);
             }
         }
-        for delta in parser.finish()? {
+        if let Some(delta) = parser.finish()? {
             collected.push_str(&delta);
         }
         assert!(parser.is_done());
         assert_eq!(collected, "Привет, мир!");
+        Ok(())
+    }
+
+    #[test]
+    fn sse_handles_unterminated_tail_and_ignores_bytes_after_done(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let line = br#"data: {"choices":[{"message":{"content":"tail"}}]}"#;
+        let no_deltas: [String; 0] = [];
+        let mut parser = SseStreamParser::default();
+        for byte in line.chunks(1) {
+            assert_eq!(parser.push_bytes(byte)?, no_deltas);
+        }
+        assert_eq!(parser.finish()?.as_deref(), Some("tail"));
+        assert_eq!(parser.finish()?, None);
+        let mut done = SseStreamParser::default();
+        assert_eq!(
+            done.push_bytes(b"data: [DONE]\r\ndata: not JSON\n")?,
+            no_deltas
+        );
+        assert_eq!(done.push_bytes(line)?, no_deltas);
+        assert_eq!(done.finish()?, None);
         Ok(())
     }
 

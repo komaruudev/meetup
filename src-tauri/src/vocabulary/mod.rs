@@ -195,16 +195,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_canonical_and_alias_lines() {
+    fn parses_canonical_and_alias_lines() -> Result<(), Box<dyn std::error::Error>> {
         let text = "# comment\nOrukeet\nKubernetes | кубернетес, кубер, к8с\n\nborrow checker | борроу чекер";
         let entries = parse_entries_from_text(text);
-        assert_eq!(entries.len(), 3);
-        assert_eq!(entries[0].canonical, "Orukeet");
-        assert_eq!(entries[0].aliases, Vec::<String>::new());
-        assert_eq!(entries[1].canonical, "Kubernetes");
-        assert_eq!(entries[1].aliases, vec!["кубернетес", "кубер", "к8с"]);
-        assert_eq!(entries[2].canonical, "borrow checker");
-        assert_eq!(entries[2].aliases, vec!["борроу чекер"]);
+        let [orukeet, kubernetes, borrow] = entries.as_slice() else {
+            return Err("expected three glossary entries".into());
+        };
+        assert_eq!(orukeet.canonical, "Orukeet");
+        assert_eq!(orukeet.aliases, Vec::<String>::new());
+        assert_eq!(kubernetes.canonical, "Kubernetes");
+        assert_eq!(kubernetes.aliases, vec!["кубернетес", "кубер", "к8с"]);
+        assert_eq!(borrow.canonical, "borrow checker");
+        assert_eq!(borrow.aliases, vec!["борроу чекер"]);
+        Ok(())
     }
 
     #[test]

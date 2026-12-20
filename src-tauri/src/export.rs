@@ -1,5 +1,4 @@
-use std::collections::HashMap;
-use std::fmt::Write as _;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -148,19 +147,17 @@ pub fn render_multipass_bundle(
     let mut out =
         String::with_capacity(detail.segments.len() * 110 * total_passes + vocab.len() * 48 + 512);
 
-    let _ = writeln!(
-        out,
-        "# {} — мультипроходная расшифровка\n",
-        detail.summary.title
-    );
-    let _ = writeln!(
-        out,
-        "- длительность: `{}`",
-        format_short_time(detail.summary.duration_ms)
-    );
-    let _ = writeln!(out, "- всего прогонов: {total_passes}");
-    if let Some(ref model) = detail.summary.model_name {
-        let _ = writeln!(out, "- модель распознавания: `{model}`");
+    out.extend([
+        "# ",
+        &detail.summary.title,
+        " — мультипроходная расшифровка\n\n- длительность: `",
+        &format_short_time(detail.summary.duration_ms),
+        "`\n- всего прогонов: ",
+        &total_passes.to_string(),
+        "\n",
+    ]);
+    if let Some(model) = &detail.summary.model_name {
+        out.extend(["- модель распознавания: `", model, "`\n"]);
     }
     out.push('\n');
 
@@ -173,15 +170,17 @@ pub fn render_multipass_bundle(
             if canonical.is_empty() {
                 continue;
             }
-            if entry.aliases.is_empty() {
-                let _ = writeln!(out, "- **{canonical}**");
-            } else {
-                let _ = writeln!(
-                    out,
-                    "- **{canonical}** — варианты: {}",
-                    entry.aliases.join(", ")
-                );
+            out.extend(["- **", canonical, "**"]);
+            if !entry.aliases.is_empty() {
+                out.push_str(" — варианты: ");
+                for (idx, alias) in entry.aliases.iter().enumerate() {
+                    if idx != 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(alias);
+                }
             }
+            out.push('\n');
         }
         out.push('\n');
     }
@@ -192,20 +191,25 @@ pub fn render_multipass_bundle(
         .device_label
         .as_deref()
         .unwrap_or("локальное устройство");
-    let _ = writeln!(
-        out,
-        "- **прогон 1 (основной)** — {primary_device} (сегментов: {})",
-        detail.segments.len()
-    );
+    out.extend([
+        "- **прогон 1 (основной)** — ",
+        primary_device,
+        " (сегментов: ",
+        &detail.segments.len().to_string(),
+        ")\n",
+    ]);
     for pass in passes {
-        let _ = writeln!(
-            out,
-            "- **прогон {}** — {} (`{}`; сегментов: {})",
-            pass.pass_number,
-            pass.label,
-            pass.params_summary,
-            pass.segments.len()
-        );
+        out.extend([
+            "- **прогон ",
+            &pass.pass_number.to_string(),
+            "** — ",
+            &pass.label,
+            " (`",
+            &pass.params_summary,
+            "`; сегментов: ",
+            &pass.segments.len().to_string(),
+            ")\n",
+        ]);
     }
     out.push('\n');
 
@@ -232,97 +236,80 @@ pub fn render_aligned_multipass_sections(
         speaker_names.insert(spk.speaker_id, spk.display_name.as_str());
     }
 
-    let mut max_end_ms = primary.iter().map(|s| s.end_ms).max().unwrap_or(0);
-    for pass in passes {
-        if let Some(end) = pass.segments.iter().map(|s| s.end_ms).max() {
-            max_end_ms = max_end_ms.max(end);
+    // Sparse recording timestamps must not allocate one bucket per elapsed window.
+    let mut windows: BTreeMap<i64, HashMap<usize, Vec<&DialogueSegment>>> = BTreeMap::new();
+    for (pass_idx, segments) in std::iter::once(primary)
+        .chain(passes.iter().map(|pass| pass.segments.as_slice()))
+        .enumerate()
+    {
+        for seg in segments {
+            let start = seg.start_ms.max(0);
+            let end = seg.end_ms.max(start);
+            let midpoint = start + (end - start) / 2;
+            let window = midpoint - midpoint % MULTIPASS_WINDOW_MS;
+            windows
+                .entry(window)
+                .or_default()
+                .entry(pass_idx)
+                .or_default()
+                .push(seg);
         }
     }
-
-    if max_end_ms <= 0 && primary.is_empty() && passes.iter().all(|p| p.segments.is_empty()) {
+    if windows.is_empty() {
         return "_сегменты расшифровки отсутствуют_\n".to_string();
     }
 
-    let num_windows = usize::try_from((max_end_ms / MULTIPASS_WINDOW_MS) + 1)
-        .unwrap_or(1)
-        .max(1);
-
-    let mut primary_buckets: Vec<Vec<&DialogueSegment>> = vec![Vec::new(); num_windows];
-    for seg in primary {
-        let idx = window_index_for(seg, num_windows);
-        primary_buckets[idx].push(seg);
-    }
-
-    let mut extra_buckets: Vec<Vec<Vec<&DialogueSegment>>> =
-        vec![vec![Vec::new(); num_windows]; passes.len()];
-    for (p_idx, pass) in passes.iter().enumerate() {
-        for seg in &pass.segments {
-            let idx = window_index_for(seg, num_windows);
-            extra_buckets[p_idx][idx].push(seg);
-        }
-    }
-
-    let mut out = String::with_capacity(primary.len() * 120 * (1 + passes.len()) + 256);
-    for w_idx in 0..num_windows {
-        let has_primary = !primary_buckets[w_idx].is_empty();
-        let has_extra = extra_buckets.iter().any(|b| !b[w_idx].is_empty());
-        if !has_primary && !has_extra {
-            continue;
-        }
-
-        let w_start = i64::try_from(w_idx).unwrap_or(0) * MULTIPASS_WINDOW_MS;
-        let w_end = w_start + MULTIPASS_WINDOW_MS;
-        let _ = writeln!(
-            out,
-            "### окно `{} – {}`\n",
-            format_short_time(w_start),
-            format_short_time(w_end)
-        );
-
+    let mut out = String::new();
+    for (start, groups) in windows {
+        out.extend([
+            "### окно `",
+            &format_short_time(start),
+            " – ",
+            &format_short_time(start.saturating_add(MULTIPASS_WINDOW_MS)),
+            "`\n\n",
+        ]);
         out.push_str("**прогон 1 (основной)**\n");
-        if primary_buckets[w_idx].is_empty() {
-            out.push_str("- _тишина / не распознано_\n");
-        } else {
-            for seg in &primary_buckets[w_idx] {
-                let label = speaker_label(seg.speaker_id, &speaker_names);
-                let _ = writeln!(
-                    out,
-                    "- `{}` **{}**: {}",
-                    format_short_time(seg.start_ms),
-                    label,
-                    seg.text
-                );
-            }
-        }
-        out.push('\n');
-
-        for (p_idx, pass) in passes.iter().enumerate() {
-            let _ = writeln!(out, "**прогон {} ({})**", pass.pass_number, pass.label);
-            if extra_buckets[p_idx][w_idx].is_empty() {
-                out.push_str("- _тишина / не распознано_\n");
-            } else {
-                for seg in &extra_buckets[p_idx][w_idx] {
-                    let label = speaker_label(seg.speaker_id, &speaker_names);
-                    let _ = writeln!(
-                        out,
-                        "- `{}` **{}**: {}",
-                        format_short_time(seg.start_ms),
-                        label,
-                        seg.text
-                    );
-                }
-            }
-            out.push('\n');
+        append_window_segments(&mut out, groups.get(&0).map(Vec::as_slice), &speaker_names);
+        for (index, pass) in passes.iter().enumerate() {
+            out.extend([
+                "**прогон ",
+                &pass.pass_number.to_string(),
+                " (",
+                &pass.label,
+                ")**\n",
+            ]);
+            append_window_segments(
+                &mut out,
+                groups.get(&(index + 1)).map(Vec::as_slice),
+                &speaker_names,
+            );
         }
     }
-
     out
 }
 
-fn window_index_for(seg: &DialogueSegment, num_windows: usize) -> usize {
-    let mid_ms = (seg.start_ms.max(0) + seg.end_ms.max(seg.start_ms)) / 2;
-    let raw = usize::try_from(mid_ms / MULTIPASS_WINDOW_MS).unwrap_or(0);
-    raw.min(num_windows.saturating_sub(1))
+fn append_window_segments(
+    out: &mut String,
+    segments: Option<&[&DialogueSegment]>,
+    speakers: &HashMap<i32, &str>,
+) {
+    if let Some(segments) = segments {
+        for seg in segments {
+            let label = speaker_label(seg.speaker_id, speakers);
+            out.extend([
+                "- `",
+                &format_short_time(seg.start_ms),
+                "` **",
+                label.as_ref(),
+                "**: ",
+                &seg.text,
+                "\n",
+            ]);
+        }
+    } else {
+        out.push_str("- _тишина / не распознано_\n");
+    }
+    out.push('\n');
 }
 
 /// Format an AI-generated summary for disk export (`.md` or `.txt`).
@@ -339,16 +326,16 @@ pub fn export_summary_text(title: &str, content_md: &str, format: SummaryExportF
         }
         SummaryExportFormat::Txt => {
             let mut out = String::with_capacity(content_md.len() + title.len() + 32);
-            let _ = writeln!(out, "{title} — резюме встречи\n");
+            out.extend([title, " — резюме встречи\n\n"]);
             let mut fence_width = None;
             for raw_line in content_md.lines() {
                 let marker = raw_line.trim_start();
                 let backticks = marker.bytes().take_while(|byte| *byte == b'`').count();
                 if let Some(width) = fence_width {
-                    if backticks >= width && marker[backticks..].trim().is_empty() {
+                    if backticks >= width && marker.trim_start_matches('`').trim().is_empty() {
                         fence_width = None;
                     } else {
-                        let _ = writeln!(out, "{raw_line}");
+                        out.extend([raw_line, "\n"]);
                     }
                     continue;
                 }
@@ -358,14 +345,17 @@ pub fn export_summary_text(title: &str, content_md: &str, format: SummaryExportF
                 }
                 let line = raw_line.trim_end();
                 if let Some(heading) = line.strip_prefix("### ") {
-                    let _ = writeln!(out, "{}:", strip_inline_md(heading));
+                    out.push_str(&strip_inline_md(heading));
+                    out.push(':');
                 } else if let Some(heading) = line.strip_prefix("## ") {
-                    let _ = writeln!(out, "\n{}", strip_inline_md(heading).to_uppercase());
+                    out.push('\n');
+                    out.push_str(&strip_inline_md(heading).to_uppercase());
                 } else if let Some(heading) = line.strip_prefix("# ") {
-                    let _ = writeln!(out, "{}", strip_inline_md(heading));
+                    out.push_str(&strip_inline_md(heading));
                 } else {
-                    let _ = writeln!(out, "{}", strip_inline_md(line));
+                    out.push_str(&strip_inline_md(line));
                 }
+                out.push('\n');
             }
             out
         }
@@ -429,13 +419,14 @@ fn render_srt(segments: &[DialogueSegment], speakers: &HashMap<i32, &str>) -> St
             out.push('\n');
         }
         let label = speaker_label(seg.speaker_id, speakers);
-        let _ = write!(
-            out,
-            "{}\n{} --> {}\n[",
-            idx + 1,
-            format_timestamp(seg.start_ms, ','),
-            format_timestamp(seg.end_ms, ','),
-        );
+        out.extend([
+            (idx + 1).to_string().as_str(),
+            "\n",
+            &format_timestamp(seg.start_ms, ','),
+            " --> ",
+            &format_timestamp(seg.end_ms, ','),
+            "\n[",
+        ]);
         write_caption_label(&mut out, &label, false);
         out.push_str("] ");
         write_caption_lines(&mut out, &seg.text, false);
@@ -452,12 +443,12 @@ fn render_vtt(segments: &[DialogueSegment], speakers: &HashMap<i32, &str>) -> St
             out.push('\n');
         }
         let label = speaker_label(seg.speaker_id, speakers);
-        let _ = write!(
-            out,
-            "{} --> {}\n<v ",
-            format_timestamp(seg.start_ms, '.'),
-            format_timestamp(seg.end_ms, '.'),
-        );
+        out.extend([
+            format_timestamp(seg.start_ms, '.').as_str(),
+            " --> ",
+            &format_timestamp(seg.end_ms, '.'),
+            "\n<v ",
+        ]);
         write_caption_label(&mut out, &label, true);
         out.push('>');
         write_caption_lines(&mut out, &seg.text, true);
@@ -470,13 +461,15 @@ fn render_txt(segments: &[DialogueSegment], speakers: &HashMap<i32, &str>) -> St
     let mut out = String::with_capacity(segments.len() * 80);
     for seg in segments {
         let label = speaker_label(seg.speaker_id, speakers);
-        let _ = writeln!(
-            out,
-            "[{}] {}: {}",
-            format_short_time(seg.start_ms),
-            label,
-            seg.text
-        );
+        out.extend([
+            "[",
+            &format_short_time(seg.start_ms),
+            "] ",
+            label.as_ref(),
+            ": ",
+            &seg.text,
+            "\n",
+        ]);
     }
     out
 }
@@ -487,16 +480,18 @@ fn render_markdown(
     speakers: &HashMap<i32, &str>,
 ) -> String {
     let mut out = String::with_capacity(segments.len() * 96 + title.len() + 32);
-    let _ = writeln!(out, "# {title}\n");
+    out.extend(["# ", title, "\n\n"]);
     for seg in segments {
         let label = speaker_label(seg.speaker_id, speakers);
-        let _ = writeln!(
-            out,
-            "**{}** `{}`  \n{}\n",
-            label,
-            format_short_time(seg.start_ms),
-            seg.text
-        );
+        out.extend([
+            "**",
+            label.as_ref(),
+            "** `",
+            &format_short_time(seg.start_ms),
+            "`  \n",
+            &seg.text,
+            "\n\n",
+        ]);
     }
     out
 }
@@ -599,10 +594,19 @@ mod tests {
     }
 
     #[test]
-    fn multiline_subtitles_keep_caption_boundaries_and_literal_webvtt_text() -> AppResult<()> {
+    fn multiline_subtitles_keep_caption_boundaries_and_literal_webvtt_text(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let mut detail = sample_detail();
-        detail.speakers[0].display_name = "Аня\r\n & <коллега>".to_string();
-        detail.segments[0].text = "first <line>\r\n\r\nsecond & line\n \nthird".to_string();
+        detail
+            .speakers
+            .first_mut()
+            .ok_or("missing fixture speaker")?
+            .display_name = "Аня\r\n & <коллега>".to_string();
+        detail
+            .segments
+            .first_mut()
+            .ok_or("missing fixture segment")?
+            .text = "first <line>\r\n\r\nsecond & line\n \nthird".to_string();
         detail.segments.push(DialogueSegment {
             id: "s2".to_string(),
             speaker_id: 1,
@@ -626,9 +630,14 @@ mod tests {
     }
 
     #[test]
-    fn speaker_exports_keep_the_selected_id_and_original_timestamps() -> AppResult<()> {
+    fn speaker_exports_keep_the_selected_id_and_original_timestamps(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let mut detail = sample_detail();
-        detail.speakers[0].display_name = "Participant".to_string();
+        detail
+            .speakers
+            .first_mut()
+            .ok_or("missing fixture speaker")?
+            .display_name = "Participant".to_string();
         detail.speakers.push(SpeakerMeta {
             speaker_id: 2,
             display_name: "Participant".to_string(),
@@ -677,6 +686,19 @@ mod tests {
             export_speaker_transcript(sample_detail(), 2, ExportFormat::Srt),
             Err(MeetupError::InvalidInput(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn aligned_export_does_not_allocate_empty_windows_for_sparse_timestamps(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut detail = sample_detail();
+        let seg = detail.segments.first_mut().ok_or("missing transcript")?;
+        seg.start_ms = i64::MAX - 1;
+        seg.end_ms = i64::MAX;
+        let output = render_aligned_multipass_sections(&detail.segments, &[], &detail.speakers);
+        assert_eq!(output.matches("### ").count(), 1);
+        assert!(output.contains("Kubernetes"));
         Ok(())
     }
 

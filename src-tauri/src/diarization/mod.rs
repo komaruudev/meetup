@@ -64,10 +64,10 @@ pub fn align_words_to_speakers(
     }
 
     apply_hysteresis_smoothing(&mut assigned, HYSTERESIS_MS);
-    group_into_dialogue_segments(&assigned)
+    group_owned_words(assigned.into_iter())
 }
 
-/// Choose the speaker with maximum temporal overlap (tie-broken by `IoU`, then confidence).
+/// Choose the speaker with maximum temporal overlap (tie-broken by `IoU`, then interval order).
 /// Falls back to the nearest interval within 1.5 s if the word falls in a slight boundary gap.
 fn best_speaker_for_word(
     word: &TimedWord,
@@ -75,33 +75,30 @@ fn best_speaker_for_word(
     max_speakers: Option<i32>,
 ) -> i32 {
     let w_start = word.start_ms;
-    let w_end = word.end_ms.max(word.start_ms + 1);
-    let w_len = w_end - w_start;
+    let w_end = word.end_ms.max(word.start_ms.saturating_add(1));
 
     let mut best_speaker = if word.speaker_id > 0 {
         word.speaker_id
     } else {
         1
     };
-    let mut best_overlap = 0_i64;
-    let mut best_iou = 0.0_f64;
+    let mut best_overlap = 0_u64;
+    let mut best_union = u64::MAX;
 
     for iv in intervals {
         let spk = clamp_speaker_id(iv.speaker_id, max_speakers);
         let iv_start = iv.start_ms;
-        let iv_end = iv.end_ms.max(iv.start_ms + 1);
+        let iv_end = iv.end_ms.max(iv.start_ms.saturating_add(1));
 
         let ov_start = w_start.max(iv_start);
         let ov_end = w_end.min(iv_end);
-        let overlap = (ov_end - ov_start).max(0);
-
-        if overlap > 0 {
-            let union = (w_len + (iv_end - iv_start) - overlap).max(1);
-            #[allow(clippy::cast_precision_loss)]
-            let iou = overlap as f64 / union as f64;
-            if overlap > best_overlap || (overlap == best_overlap && iou > best_iou) {
+        if ov_end > ov_start {
+            let overlap = ov_end.abs_diff(ov_start);
+            // At equal overlap, a smaller union is exactly a higher IoU.
+            let union = w_end.max(iv_end).abs_diff(w_start.min(iv_start));
+            if overlap > best_overlap || (overlap == best_overlap && union < best_union) {
                 best_overlap = overlap;
-                best_iou = iou;
+                best_union = union;
                 best_speaker = spk;
             }
         }
@@ -112,13 +109,13 @@ fn best_speaker_for_word(
     }
 
     // Nearest-interval fallback when diarizer boundaries lag/lead by a few hundred ms.
-    let w_mid = (w_start + w_end) / 2;
-    let mut nearest_dist = i64::MAX;
+    let w_mid = i128::from(w_start.midpoint(w_end));
+    let mut nearest_dist = i128::MAX;
     for iv in intervals {
-        let dist = if w_mid < iv.start_ms {
-            iv.start_ms - w_mid
-        } else if w_mid > iv.end_ms {
-            w_mid - iv.end_ms
+        let dist = if w_mid < i128::from(iv.start_ms) {
+            i128::from(iv.start_ms) - w_mid
+        } else if w_mid > i128::from(iv.end_ms) {
+            w_mid - i128::from(iv.end_ms)
         } else {
             0
         };
@@ -131,7 +128,7 @@ fn best_speaker_for_word(
     best_speaker
 }
 
-fn clamp_speaker_id(raw_id: i32, max_speakers: Option<i32>) -> i32 {
+const fn clamp_speaker_id(raw_id: i32, max_speakers: Option<i32>) -> i32 {
     let base = if raw_id <= 0 { 1 } else { raw_id };
     if let Some(limit) = max_speakers {
         if limit >= 1 && base > limit {
@@ -144,38 +141,28 @@ fn clamp_speaker_id(raw_id: i32, max_speakers: Option<i32>) -> i32 {
 /// Suppress short speaker runs (`< threshold_ms`) surrounded by the same speaker on both sides,
 /// preventing visual chatter from brief overlapping filler sounds.
 fn apply_hysteresis_smoothing(words: &mut [TimedWord], threshold_ms: i64) {
-    if words.len() < 3 {
-        return;
-    }
-
-    // Identify contiguous speaker runs as (start_idx, end_idx_exclusive, speaker_id).
-    let mut runs: Vec<(usize, usize, i32)> = Vec::new();
-    let mut run_start = 0_usize;
-    for i in 1..words.len() {
-        if words[i].speaker_id != words[run_start].speaker_id {
-            runs.push((run_start, i, words[run_start].speaker_id));
-            run_start = i;
-        }
-    }
-    runs.push((run_start, words.len(), words[run_start].speaker_id));
-
-    if runs.len() < 3 {
-        return;
-    }
-
-    for r in 1..(runs.len() - 1) {
-        let (s_idx, e_idx, _) = runs[r];
-        let prev_spk = runs[r - 1].2;
-        let next_spk = runs[r + 1].2;
-
-        if prev_spk == next_spk {
-            let duration = words[e_idx - 1].end_ms - words[s_idx].start_ms;
-            if duration < threshold_ms {
-                for word in &mut words[s_idx..e_idx] {
-                    word.speaker_id = prev_spk;
-                }
-                runs[r].2 = prev_spk;
+    let mut runs = words
+        .chunk_by_mut(|a, b| a.speaker_id == b.speaker_id)
+        .peekable();
+    let mut previous = None;
+    while let Some(run) = runs.next() {
+        let (Some(first), Some(last)) = (run.first(), run.last()) else {
+            continue;
+        };
+        let duration = last.end_ms.saturating_sub(first.start_ms);
+        let right = runs
+            .peek()
+            .and_then(|next| next.first())
+            .map(|word| word.speaker_id);
+        let speaker = first.speaker_id;
+        if let Some(neighbor) =
+            previous.filter(|left| Some(*left) == right && duration < threshold_ms)
+        {
+            for word in run {
+                word.speaker_id = neighbor;
             }
+        } else {
+            previous = Some(speaker);
         }
     }
 }
@@ -183,44 +170,38 @@ fn apply_hysteresis_smoothing(words: &mut [TimedWord], threshold_ms: i64) {
 /// Merge contiguous words of the same speaker into readable dialogue blocks.
 #[must_use]
 pub fn group_into_dialogue_segments(words: &[TimedWord]) -> Vec<DialogueSegment> {
-    if words.is_empty() {
-        return Vec::new();
-    }
-
-    let mut segments = Vec::new();
-    let mut current_words: Vec<TimedWord> = Vec::with_capacity(24);
-
-    for word in words {
-        let should_split = current_words.last().is_some_and(|prev| {
-            prev.speaker_id != word.speaker_id || (word.start_ms - prev.end_ms) > PAUSE_SPLIT_MS
-        });
-
-        if should_split && !current_words.is_empty() {
-            segments.push(build_segment(&current_words));
-            current_words.clear();
-        }
-        current_words.push(word.clone());
-    }
-
-    if !current_words.is_empty() {
-        segments.push(build_segment(&current_words));
-    }
-
-    segments
+    group_owned_words(words.iter().cloned())
 }
 
-fn build_segment(words: &[TimedWord]) -> DialogueSegment {
-    let first = &words[0];
-    let last = &words[words.len() - 1];
-    let text = join_words(words);
-    DialogueSegment {
-        id: Uuid::new_v4().to_string(),
-        speaker_id: first.speaker_id,
-        start_ms: first.start_ms,
-        end_ms: last.end_ms,
-        text,
-        words: words.to_vec(),
+fn group_owned_words(mut words: impl Iterator<Item = TimedWord>) -> Vec<DialogueSegment> {
+    let mut segments = Vec::new();
+    let mut next = words.next();
+    while let Some(first) = next.take() {
+        let speaker_id = first.speaker_id;
+        let start_ms = first.start_ms;
+        let mut end_ms = first.end_ms;
+        let mut group = Vec::with_capacity(24);
+        group.push(first);
+        for word in words.by_ref() {
+            if word.speaker_id != speaker_id
+                || word.start_ms.saturating_sub(end_ms) > PAUSE_SPLIT_MS
+            {
+                next = Some(word);
+                break;
+            }
+            end_ms = word.end_ms;
+            group.push(word);
+        }
+        segments.push(DialogueSegment {
+            id: Uuid::new_v4().to_string(),
+            speaker_id,
+            start_ms,
+            end_ms,
+            text: join_words(&group),
+            words: group,
+        });
     }
+    segments
 }
 
 /// Join word tokens into natural Russian/English prose without inserting spaces before punctuation.
@@ -261,7 +242,8 @@ mod tests {
     }
 
     #[test]
-    fn aligns_words_by_iou_and_smooths_short_hysteresis_blip() {
+    fn aligns_words_by_iou_and_smooths_short_hysteresis_blip(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let words = vec![
             word("Привет,", 0, 500),
             word("давайте", 500, 900),
@@ -300,10 +282,13 @@ mod tests {
         ];
 
         let segments = align_words_to_speakers(&words, &intervals, None);
-        assert_eq!(segments.len(), 2);
-        assert_eq!(segments[0].speaker_id, 1);
-        assert_eq!(segments[0].text, "Привет, давайте ну начнём доклад.");
-        assert_eq!(segments[1].speaker_id, 2);
-        assert_eq!(segments[1].text, "Спасибо, поехали.");
+        let [first, second] = segments.as_slice() else {
+            return Err("expected two dialogue segments".into());
+        };
+        assert_eq!(first.speaker_id, 1);
+        assert_eq!(first.text, "Привет, давайте ну начнём доклад.");
+        assert_eq!(second.speaker_id, 2);
+        assert_eq!(second.text, "Спасибо, поехали.");
+        Ok(())
     }
 }
