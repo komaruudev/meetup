@@ -4,6 +4,7 @@
   import { formatBookmarkTime, formatTimestamp, mediaExtension, parseTimestampToMs, speakerTheme } from "../format";
   import { forgetPlaybackProgress, readPlaybackProgress, recordPlaybackProgress } from "../playback-progress";
   import { appStore } from "../state.svelte";
+  import { createSegmentLookup } from "../transcript-time-index";
 
   let videoEl = $state<HTMLVideoElement | null>(null);
   let metadataVideo = $state.raw<HTMLVideoElement | null>(null);
@@ -144,14 +145,14 @@
     hoverRatio === null ? null : Math.round(hoverRatio * effectiveDurationMs),
   );
 
+  let timelineSegments = $derived(appStore.activeProject?.segments ?? []);
+  let findTimelineSegment = $derived(createSegmentLookup(timelineSegments));
   let hoverSpeakerLabel = $derived.by(() => {
-    if (hoverTimeMs === null || !appStore.activeProject) return null;
-    for (const seg of appStore.activeProject.segments) {
-      if (hoverTimeMs >= seg.startMs && hoverTimeMs <= seg.endMs) {
-        return appStore.speakerNameMap.get(seg.speakerId) ?? `спикер ${seg.speakerId}`;
-      }
-    }
-    return null;
+    if (hoverTimeMs === null) return null;
+    const index = findTimelineSegment(hoverTimeMs);
+    if (index < 0) return null;
+    const seg = timelineSegments[index];
+    return appStore.speakerNameMap.get(seg.speakerId) ?? `спикер ${seg.speakerId}`;
   });
 
   // Reset media display flags whenever active project path changes

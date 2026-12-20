@@ -3,6 +3,7 @@
   import { tick, untrack } from "svelte";
   import { formatTimestamp, formatTranscriptQuote, formatTranscriptQuotes, makeVocabularySuggestion, pluralizePasses, speakerTheme } from "../format";
   import { estimateSpeakerCoverage } from "../speaker-coverage";
+  import { createSegmentLookup } from "../transcript-time-index";
   import { appStore } from "../state.svelte";
   import {
     ESTIMATED_TRANSCRIPT_ROW_HEIGHT,
@@ -99,17 +100,8 @@
     return filteredSegments.findIndex((segment) => segment.id === selected.segmentId);
   });
 
-  // Active segment index for current video playhead
-  let activeIndex = $derived.by(() => {
-    const t = appStore.currentTimeMs;
-    const list = filteredSegments;
-    for (let i = 0; i < list.length; i += 1) {
-      if (t >= list[i].startMs && t <= list[i].endMs + 250) {
-        return i;
-      }
-    }
-    return -1;
-  });
+  let findFilteredSegment = $derived(createSegmentLookup(filteredSegments));
+  let activeIndex = $derived(findFilteredSegment(appStore.currentTimeMs, 250));
 
   // Virtualized window indices (active when > 60 segments for effortless 60fps on long meetups)
   let useVirtualization = $derived(filteredSegments.length > TRANSCRIPT_VIRTUALIZATION_THRESHOLD);
