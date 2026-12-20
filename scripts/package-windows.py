@@ -175,6 +175,7 @@ def prepare(args, prefix, sys_dir, exe, out, full):
         "licenses/transcribe-MIT.txt": sys_dir / "LICENSE",
         "licenses/transcribe-third-party.md": sys_dir / "THIRD-PARTY-LICENSES.md",
         "licenses/runtime-notice.txt": ROOT / "scripts/windows-runtime-notice.txt",
+        "TESTER.txt": ROOT / "scripts/windows-tester.txt",
     })
     if full:
         resources.update(cuda_files(args.cuda_archives, out / "nvidia-redistributables"))
@@ -187,6 +188,8 @@ def prepare(args, prefix, sys_dir, exe, out, full):
                          "windows": {"nsis": {"compression": "zlib"}}}}
     if full:
         config["bundle"]["licenseFile"] = str(resources["licenses/NVIDIA-cuda_cudart.txt"])
+    else:
+        config["bundle"]["windows"]["nsis"]["installerHooks"] = str(ROOT / "scripts/windows-base.nsh")
     cfg = out / "tauri-package.json"
     cfg.write_text(json.dumps(config), encoding="utf-8")
     return cfg, resources
@@ -213,6 +216,12 @@ def verify_installer(setup, expected, cuda_enabled):
         # No model, profile or user data needed. The child checks the registered CPU backend.
         clean_env = dict(os.environ, PATH=str(Path(os.environ["SystemRoot"]) / "System32"))
         run([executables[0], "--meetup-probe-base"], cwd=app, env=clean_env, timeout=60)
+        probe = subprocess.run([executables[0], "--meetup-probe-cuda"], cwd=app, env=clean_env,
+                               timeout=60, check=False)
+        expected_codes = (0, 22) if cuda_enabled else (20, 21)
+        require(probe.returncode in expected_codes,
+                f"Unexpected CUDA probe status {probe.returncode}; expected {expected_codes}")
+        return probe.returncode
 
 
 def main():
@@ -253,7 +262,9 @@ def main():
         sha = digest(setup)
         (out / "SHA256SUMS.txt").write_text(f"{sha}  {setup.name}\n", encoding="ascii")
         expected = {dst: digest(src) for dst, src in {"meetup.exe": exe, **files}.items()}
-        verify_installer(setup, expected, edition == "cuda")
+        status = verify_installer(setup, expected, edition == "cuda")
+        (out / "probe-result.json").write_text(json.dumps({"base": 0, "cuda": status}), encoding="ascii")
+        shutil.copyfile(ROOT / "scripts/windows-tester.txt", out / "TESTER.txt")
         (out / "payload-sha256.json").write_text(json.dumps(expected, indent=2), encoding="utf-8")
         print(f"{sha}  {setup}", flush=True)
 
