@@ -6,7 +6,7 @@ use reqwest::Client;
 use rustls::{ClientConfig, RootCertStore};
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum ClientError {
+pub enum ClientError {
     #[error(transparent)]
     Tls(#[from] rustls::Error),
     #[error(transparent)]
@@ -15,7 +15,7 @@ pub(crate) enum ClientError {
 
 /// Keep the same bundled Mozilla trust anchors and HTTP/1.1 behavior on every desktop.
 /// Do not change the process-global TLS provider used by other libraries.
-pub(crate) fn client(connect_timeout: Duration) -> Result<Client, ClientError> {
+pub fn client(connect_timeout: Duration) -> Result<Client, ClientError> {
     let roots = RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
