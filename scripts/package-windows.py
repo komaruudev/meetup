@@ -221,6 +221,14 @@ def verify_installer(setup, expected, cuda_enabled):
         expected_codes = (0, 22) if cuda_enabled else (20, 21)
         require(probe.returncode in expected_codes,
                 f"Unexpected CUDA probe status {probe.returncode}; expected {expected_codes}")
+        # Mutate only this disposable extraction, never the SDK or an installation.
+        if cuda_enabled:
+            (app / "ggml-cuda.dll").rename(app / "ggml-cuda.disabled")
+            missing = subprocess.run([executables[0], "--meetup-probe-cuda"], cwd=app,
+                                     env=clean_env, timeout=60, check=False)
+            require(missing.returncode == 21, f"Missing CUDA module not rejected: {missing.returncode}")
+        (app / "ggml-vulkan.dll").rename(app / "ggml-vulkan.disabled")
+        run([executables[0], "--meetup-probe-base"], cwd=app, env=clean_env, timeout=60)
         return probe.returncode
 
 
@@ -263,7 +271,8 @@ def main():
         (out / "SHA256SUMS.txt").write_text(f"{sha}  {setup.name}\n", encoding="ascii")
         expected = {dst: digest(src) for dst, src in {"meetup.exe": exe, **files}.items()}
         status = verify_installer(setup, expected, edition == "cuda")
-        (out / "probe-result.json").write_text(json.dumps({"base": 0, "cuda": status}), encoding="ascii")
+        (out / "probe-result.json").write_text(json.dumps({"base": 0, "cuda": status, "cpu_without_gpu_modules": 0,
+                                                         "missing_cuda_module": 21 if edition == "cuda" else None}), encoding="ascii")
         shutil.copyfile(ROOT / "scripts/windows-tester.txt", out / "TESTER.txt")
         (out / "payload-sha256.json").write_text(json.dumps(expected, indent=2), encoding="utf-8")
         print(f"{sha}  {setup}", flush=True)
