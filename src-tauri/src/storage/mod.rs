@@ -1228,6 +1228,7 @@ impl Storage {
         }
 
         let conn = self.connect()?;
+        // The FTS5 rank cursor applies its built-in BM25 order before joining hit metadata.
         let mut stmt = conn.prepare(
             "SELECT f.project_id, p.title, f.segment_id, s.speaker_id, s.start_ms,
                     snippet(segments_fts, 2, '«', '»', '…', 18)
@@ -1235,7 +1236,7 @@ impl Storage {
              JOIN segments s ON s.id = f.segment_id
              JOIN projects p ON p.id = f.project_id
              WHERE segments_fts MATCH ?1
-             ORDER BY bm25(segments_fts)
+             ORDER BY f.rank
              LIMIT ?2",
         )?;
 
@@ -2203,6 +2204,53 @@ mod tests {
                 .map(|row| row.speaker_id),
             Some(1)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn fts_rank_preserves_bm25_relevance_ties_and_limit() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+        let storage = Storage::open(dir.path().join("test.db"), dir.path().join("models"))?;
+        let first = storage.create_project("first", "a.mp4", 1000, None, None, None)?;
+        let second = storage.create_project("second", "b.mp4", 1000, None, None, None)?;
+        let segment = |id: &str, text: &str| DialogueSegment {
+            id: id.into(),
+            speaker_id: 1,
+            start_ms: 0,
+            end_ms: 1000,
+            text: text.into(),
+            words: Vec::new(),
+        };
+        storage.save_project_segments(
+            &first.id,
+            &[
+                segment("z-tie", "testing"),
+                segment("weak", "testing project meeting notes"),
+            ],
+        )?;
+        storage.save_project_segments(
+            &second.id,
+            &[
+                segment("a-tie", "testing"),
+                segment("strong", "testing testing"),
+            ],
+        )?;
+
+        let conn = storage.connect()?;
+        let mut reference = conn.prepare(
+            "SELECT f.segment_id FROM segments_fts f
+             JOIN segments s ON s.id = f.segment_id JOIN projects p ON p.id = f.project_id
+             WHERE segments_fts MATCH ?1 ORDER BY bm25(segments_fts) LIMIT ?2",
+        )?;
+        for limit in 0..=4 {
+            let expected = reference
+                .query_map(params![sanitize_fts_query("test"), limit], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let actual = storage.search_transcripts("test", limit)?;
+            assert!(actual.iter().map(|hit| &hit.segment_id).eq(&expected));
+        }
         Ok(())
     }
 
