@@ -31,6 +31,21 @@ import type {
 } from "./types";
 import { SUPPORTED_MEDIA_EXTENSIONS } from "./format";
 
+export interface CudaStatus {
+  supported: boolean;
+  requested: boolean;
+  active: boolean;
+  notice: string | null;
+}
+
+export function getCudaStatus(): Promise<CudaStatus> {
+  return invoke<CudaStatus>("get_cuda_status");
+}
+
+export function setCudaEnabled(enabled: boolean): Promise<CudaStatus> {
+  return invoke<CudaStatus>("set_cuda_enabled", { enabled });
+}
+
 export function mediaAssetUrl(localPath: string): string {
   return convertFileSrc(localPath);
 }

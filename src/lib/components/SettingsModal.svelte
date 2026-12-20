@@ -7,6 +7,7 @@
   } from "../api";
   import { formatBytes, formatSpeed } from "../format";
   import { appStore } from "../state.svelte";
+  import CudaSettings from "./CudaSettings.svelte";
   import type { AiSettings, AppSettings, DecodeMode, DevicePreference, SettingsTab } from "../types";
 
   let activeTab = $state<SettingsTab>("models");
@@ -179,7 +180,13 @@
     const pref = appStore.settingsPreview.devicePreference;
     if (pref.mode === "auto") return "auto";
     if (pref.mode === "cpu") return "cpu";
-    return `device:${pref.deviceId}`;
+    const devices = appStore.hardware?.devices ?? [];
+    const exact = devices.find((device) => device.id === pref.deviceId);
+    // Migrate display of older bare PCI/UUID preferences without rewriting saved settings.
+    const legacy = (kind?: string) => devices.find((device) =>
+      (!kind || device.backendKind === kind) && device.id.slice(device.id.indexOf(":") + 1) === pref.deviceId,
+    );
+    return `device:${(exact ?? legacy("vulkan") ?? legacy())?.id ?? pref.deviceId}`;
   }
 
   function handleDeviceChange(ev: Event) {
@@ -584,6 +591,8 @@
             в режиме авто проверяется запас видеопамяти (размер модели × 1.35) — при нехватке VRAM инференс безопасно переключится на CPU
           </p>
         </div>
+
+        <CudaSettings />
 
         {#if appStore.hardware}
           <div class="rounded-[18px] bg-white/[0.025] border border-white/[0.08] divide-y divide-white/[0.07]">

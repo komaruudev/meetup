@@ -71,10 +71,11 @@ pub fn discover_hardware() -> HardwareSummary {
     for (idx, dev) in raw_devices.into_iter().enumerate() {
         let is_discrete = matches!(dev.device_type, DeviceType::Gpu);
         let is_gpu = matches!(dev.device_type, DeviceType::Gpu | DeviceType::Igpu);
-        let id = dev
-            .device_uuid
-            .or(dev.device_id)
-            .unwrap_or_else(|| format!("{}:{idx}", dev.kind));
+        let stable = dev.device_uuid.or(dev.device_id);
+        let id = stable.map_or_else(
+            || format!("{}:{idx}", dev.kind),
+            |id| format!("{}:{id}", dev.kind),
+        );
 
         devices.push(ComputeDevice {
             id,
@@ -148,7 +149,16 @@ pub fn select_compute_device(
     match preference {
         DevicePreference::Cpu => cpu_selection(summary, None),
         DevicePreference::Device(target_id) => {
-            if let Some(dev) = summary.devices.iter().find(|d| d.id == *target_id) {
+            // Older settings saved a bare GPU UUID, shared by CUDA and Vulkan on NVIDIA.
+            let exact = summary.devices.iter().find(|d| d.id == *target_id);
+            let legacy = || {
+                summary
+                    .devices
+                    .iter()
+                    .filter(|d| d.id.split_once(':').is_some_and(|(_, id)| id == target_id))
+                    .min_by_key(|d| d.backend_kind != "vulkan")
+            };
+            if let Some(dev) = exact.or_else(legacy) {
                 if dev.is_gpu && !has_sufficient_vram(dev, model_file_bytes) {
                     return cpu_selection(
                         summary,
@@ -184,6 +194,7 @@ fn select_auto(model_file_bytes: u64, summary: &HardwareSummary) -> ResolvedComp
         let kind_rank = match d.backend_kind.as_str() {
             "metal" => 0_u8,
             "vulkan" => 1_u8,
+            "cuda" if cfg!(windows) => 0_u8, // Windows registers CUDA only after verified opt-in.
             "cuda" => 2_u8,
             _ => 3_u8,
         };
