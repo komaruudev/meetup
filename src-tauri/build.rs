@@ -1,60 +1,28 @@
-use std::{env, io, path::PathBuf};
+use std::{env, fs, io, path::PathBuf};
 
-fn link_windows_cuda() -> io::Result<()> {
-    const LIBRARIES: [&str; 4] = ["cudart", "cublas", "cublasLt", "cuda"];
-
-    if env::var("TARGET").as_deref() != Ok("x86_64-pc-windows-msvc")
-        || env::var_os("CARGO_FEATURE_CUDA").is_none()
-    {
+fn check_prebuilt_windows_modules() -> io::Result<()> {
+    println!("cargo:rerun-if-env-changed=TRANSCRIBE_DIR");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return Ok(());
     }
-
-    // transcribe-cpp-sys 0.6 exports ggml-cuda.lib but omits its CUDA import libraries
-    // from the static link manifest. Match the CUDA dependencies of the native CMake target.
-    let roots = ["CUDAToolkit_ROOT", "CUDA_PATH"];
-    for key in roots {
-        println!("cargo:rerun-if-env-changed={key}");
+    let Some(prefix) = env::var_os("TRANSCRIBE_DIR") else {
+        return Ok(()); // Cargo builds the pinned dynamic-backends feature from source.
+    };
+    let path = PathBuf::from(prefix).join("lib/transcribe-link.json");
+    println!("cargo:rerun-if-changed={}", path.display());
+    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+    if ["shared", "backend_dl"].into_iter()
+        .all(|flag| manifest.get(flag).and_then(serde_json::Value::as_bool) == Some(true))
+    {
+        Ok(())
+    } else {
+        Err(io::Error::new(io::ErrorKind::InvalidData,
+            "Windows needs dynamic backend modules; rebuild TRANSCRIBE_DIR with TRANSCRIBE_GGML_BACKEND_DL=ON"))
     }
-    let lib_dir = roots
-        .iter()
-        .filter_map(env::var_os)
-        .map(|root| PathBuf::from(root).join("lib").join("x64"))
-        .find(|dir| LIBRARIES.iter().all(|lib| dir.join(format!("{lib}.lib")).is_file()))
-        .ok_or_else(|| io::Error::new(
-            io::ErrorKind::NotFound,
-            "CUDA x64 import libraries not found; set CUDAToolkit_ROOT or CUDA_PATH to the NVIDIA CUDA Toolkit directory",
-        ))?;
-
-    println!("cargo:rustc-link-search=native={}", lib_dir.display());
-    for lib in LIBRARIES {
-        println!("cargo:rustc-link-lib=dylib={lib}");
-    }
-    Ok(())
 }
 
 fn main() -> io::Result<()> {
-    link_windows_cuda()?;
-    // Ensure CMake 4.x compatibility for native GGML/transcribe.cpp dependencies
-    if std::env::var_os("CMAKE_POLICY_VERSION_MINIMUM").is_none() {
-        println!("cargo:rustc-env=CMAKE_POLICY_VERSION_MINIMUM=3.5");
-    }
-
-    // Automatically locate `vulkan-1.lib` from the installed Vulkan SDK on Windows
-    #[cfg(target_os = "windows")]
-    if std::env::var_os("CARGO_FEATURE_VULKAN").is_some() {
-        println!("cargo:rerun-if-env-changed=VULKAN_SDK");
-        println!("cargo:rerun-if-env-changed=VK_SDK_PATH");
-        for var in ["VULKAN_SDK", "VK_SDK_PATH"] {
-            if let Some(sdk) = std::env::var_os(var) {
-                let lib_dir = PathBuf::from(sdk).join("Lib");
-                if lib_dir.is_dir() {
-                    println!("cargo:rustc-link-search=native={}", lib_dir.display());
-                    break;
-                }
-            }
-        }
-    }
-
+    check_prebuilt_windows_modules()?;
     tauri_build::build();
     Ok(())
 }
