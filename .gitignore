@@ -1,7 +1,15 @@
+# Frontend dependencies and generated output
 node_modules/
-dist/
-src-tauri/target/
-*.gguf
+/dist/
+/.vite/
+*.tsbuildinfo
 
-# Python packaging tests
+# Cargo, CMake, Tauri installers, and generated permission schemas
+/target/
+/src-tauri/target/
+/src-tauri/gen/schemas/
+
+# Local model weights and Python packaging caches
+*.gguf
 __pycache__/
+*.py[cod]
