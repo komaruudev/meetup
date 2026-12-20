@@ -1,5 +1,7 @@
 pub mod ai;
 pub mod commands;
+mod cuda;
+mod cuda_policy;
 pub mod diarization;
 pub mod engine;
 pub mod error;
@@ -46,6 +48,12 @@ fn apply_window_vibrancy(window: &tauri::WebviewWindow) {
     }
 }
 
+/// Dispatch an explicit native diagnostic without reading or writing user data.
+#[must_use]
+pub fn native_diagnostic(arg: &std::ffi::OsStr) -> Option<std::process::ExitCode> {
+    cuda::probe_argument(arg)
+}
+
 /// Entry point for the `meetup.` Tauri v2 desktop application.
 ///
 /// Logs startup and event-loop failures without panicking.
@@ -77,6 +85,9 @@ pub fn run() {
 
             let storage = Storage::open(&db_path, &models_dir)
                 .context("не удалось инициализировать локальную базу данных")?;
+            // Complete native registration before discovery, model loads, or worker startup.
+            let cuda = cuda::Control::start(&app_data_dir)?;
+            app.manage(cuda);
             let engine = EngineHandle::spawn()
                 .context("не удалось запустить фоновый движок распознавания")?;
 
@@ -92,6 +103,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            cuda::get_cuda_status,
+            cuda::set_cuda_enabled,
             commands::get_bootstrap_state,
             commands::refresh_hardware,
             commands::check_ffmpeg,
@@ -138,7 +151,14 @@ pub fn run() {
             commands::export_summary,
         ]);
 
-    if let Err(err) = builder.run(tauri::generate_context!()) {
-        tracing::error!("fatal Tauri runtime error: {err}");
+    match builder.build(tauri::generate_context!()) {
+        Ok(app) => app.run(|handle, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(cuda) = handle.try_state::<cuda::Control>() {
+                    cuda.clean_exit();
+                }
+            }
+        }),
+        Err(err) => tracing::error!("fatal Tauri runtime error: {err}"),
     }
 }

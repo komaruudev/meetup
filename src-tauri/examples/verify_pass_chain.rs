@@ -62,6 +62,8 @@ fn wait_for_finish(rx: &mpsc::Receiver<InvokeResponseBody>, project_id: &str) ->
 }
 
 fn main() -> Result<()> {
+    // Match the shipped default: this offline CPU check must never touch a CUDA module.
+    transcribe_cpp::init_backends_with(None::<&std::path::Path>, transcribe_cpp::BackendMask::CPU)?;
     let mut args = std::env::args_os().skip(1);
     let dir = PathBuf::from(
         args.next()

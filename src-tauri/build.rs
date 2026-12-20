@@ -11,7 +11,8 @@ fn check_prebuilt_windows_modules() -> io::Result<()> {
     let path = PathBuf::from(prefix).join("lib/transcribe-link.json");
     println!("cargo:rerun-if-changed={}", path.display());
     let manifest: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
-    if ["shared", "backend_dl"].into_iter()
+    if ["shared", "backend_dl"]
+        .into_iter()
         .all(|flag| manifest.get(flag).and_then(serde_json::Value::as_bool) == Some(true))
     {
         Ok(())
