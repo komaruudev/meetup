@@ -13,17 +13,18 @@ pub(crate) enum ClientError {
     Http(#[from] reqwest::Error),
 }
 
-/// Keep the same bundled Mozilla roots, ring provider and HTTP/1.1 behavior on every desktop.
+/// Keep the same bundled Mozilla trust anchors and HTTP/1.1 behavior on every desktop.
 /// Do not change the process-global TLS provider used by other libraries.
 pub(crate) fn client(connect_timeout: Duration) -> Result<Client, ClientError> {
     let roots = RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
-    let mut tls =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+    let mut tls = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Client::builder()
         .tls_backend_preconfigured(tls)
