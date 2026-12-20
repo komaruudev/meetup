@@ -1,0 +1,7 @@
+meetup. runtime components for Windows x64
+
+meetup. is MIT licensed. transcribe.cpp and its vendored components are covered by the accompanying transcribe-MIT and transcribe-third-party notices. No models are bundled.
+
+The Microsoft Visual C++ release runtime files accompanying this application are Microsoft redistributables. They are provided only for use by this application, not under meetup.'s MIT license. Windows and WebView2 are separate Microsoft software.
+
+Only the CUDA edition contains NVIDIA runtime components. They are provided solely for use with this application; use and redistribution are subject to the included NVIDIA CUDA Runtime and cuBLAS license agreements (not meetup.'s MIT license). The system display driver is not included. Installing this application does not install or update drivers or enable CUDA.
