@@ -14,7 +14,7 @@ use transcribe_cpp::{
 };
 
 use crate::commands::deliver;
-use crate::diarization::{align_words_to_speakers, DialogueSegment, SpeakerInterval, TimedWord};
+use crate::diarization::{DialogueSegment, SpeakerInterval, SpeakerTimeline, TimedWord};
 use crate::error::{AppResult, MeetupError};
 use crate::hardware::{self, DevicePreference, ResolvedCompute};
 use crate::media::TARGET_SAMPLE_RATE;
@@ -1066,6 +1066,7 @@ fn run_asr_pass_on_windows(
         .sum::<usize>()
         .max(1);
     let inference_start = Instant::now();
+    let speakers = SpeakerTimeline::new(speaker_intervals);
 
     for &(start_sample, end_sample) in windows {
         if cancel_token.is_cancelled() {
@@ -1098,8 +1099,7 @@ fn run_asr_pass_on_windows(
 
         let raw_words = extract_timed_words(&transcript, offset_ms);
         let vocab_words = post_processor.apply(&raw_words);
-        let aligned =
-            align_words_to_speakers(&vocab_words, speaker_intervals, params.speaker_count_hint);
+        let aligned = speakers.align_owned(vocab_words, params.speaker_count_hint);
 
         if !aligned.is_empty() {
             on_batch(&aligned);

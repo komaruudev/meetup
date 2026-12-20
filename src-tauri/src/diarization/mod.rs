@@ -46,25 +46,55 @@ pub fn align_words_to_speakers(
     intervals: &[SpeakerInterval],
     max_speakers_hint: Option<u32>,
 ) -> Vec<DialogueSegment> {
-    if words.is_empty() {
-        return Vec::new();
+    SpeakerTimeline::new(intervals).align_owned(words.to_vec(), max_speakers_hint)
+}
+
+const NEAREST_MS: i64 = 1_500;
+
+/// Borrowed once per ASR pass; interval order remains the tie breaker.
+pub(crate) struct SpeakerTimeline<'a> {
+    intervals: &'a [SpeakerInterval],
+    ordered: bool,
+}
+
+impl<'a> SpeakerTimeline<'a> {
+    pub(crate) fn new(intervals: &'a [SpeakerInterval]) -> Self {
+        let ordered = intervals.iter().all(|iv| iv.start_ms <= iv.end_ms)
+            && intervals.windows(2).all(|pair| {
+                matches!(pair, [left, right]
+                    if left.start_ms <= right.start_ms && left.end_ms <= right.end_ms)
+            });
+        Self { intervals, ordered }
     }
 
-    let max_spk = max_speakers_hint.and_then(|v| i32::try_from(v).ok());
-    let mut assigned = Vec::with_capacity(words.len());
-
-    for word in words {
-        let mut w = word.clone();
-        if !intervals.is_empty() {
-            w.speaker_id = best_speaker_for_word(word, intervals, max_spk);
-        } else if w.speaker_id <= 0 {
-            w.speaker_id = 1;
+    fn candidates(&self, word: &TimedWord) -> &[SpeakerInterval] {
+        if !self.ordered {
+            // Nested, reversed or unordered intervals still use the exact full scorer.
+            return self.intervals;
         }
-        assigned.push(w);
+        let earliest = word.start_ms.saturating_sub(NEAREST_MS);
+        let latest = word
+            .end_ms
+            .max(word.start_ms.saturating_add(1))
+            .saturating_add(NEAREST_MS);
+        let lo = self.intervals.partition_point(|iv| iv.end_ms < earliest);
+        let hi = self.intervals.partition_point(|iv| iv.start_ms <= latest);
+        // Keep both exact 1.5 s boundaries and original order for ties.
+        self.intervals.get(lo..hi).unwrap_or(self.intervals)
     }
 
-    apply_hysteresis_smoothing(&mut assigned, HYSTERESIS_MS);
-    group_owned_words(assigned.into_iter())
+    pub(crate) fn align_owned(
+        &self,
+        mut words: Vec<TimedWord>,
+        max_speakers_hint: Option<u32>,
+    ) -> Vec<DialogueSegment> {
+        let max_spk = max_speakers_hint.and_then(|v| i32::try_from(v).ok());
+        for word in &mut words {
+            word.speaker_id = best_speaker_for_word(word, self.candidates(word), max_spk);
+        }
+        apply_hysteresis_smoothing(&mut words, HYSTERESIS_MS);
+        group_owned_words(words.into_iter())
+    }
 }
 
 /// Choose the speaker with maximum temporal overlap (tie-broken by `IoU`, then interval order).
@@ -119,7 +149,7 @@ fn best_speaker_for_word(
         } else {
             0
         };
-        if dist < nearest_dist && dist <= 1_500 {
+        if dist < nearest_dist && dist <= i128::from(NEAREST_MS) {
             nearest_dist = dist;
             best_speaker = clamp_speaker_id(iv.speaker_id, max_speakers);
         }
@@ -239,6 +269,71 @@ mod tests {
             end_ms,
             speaker_id: 0,
         }
+    }
+
+    fn interval(speaker_id: i32, start_ms: i64, end_ms: i64) -> SpeakerInterval {
+        SpeakerInterval {
+            speaker_id,
+            start_ms,
+            end_ms,
+            confidence: 1.0,
+        }
+    }
+
+    #[test]
+    fn bounded_scorer_matches_full_scan_on_ties_gaps_overlap_and_extremes() {
+        let cases = [
+            vec![],
+            vec![
+                interval(4, i64::MIN, i64::MIN),
+                interval(5, -2_000, -1_000),
+                interval(3, -2_000, -1_000),
+                interval(1, -1_500, -100),
+                interval(8, 2_900, 2_900),
+                interval(2, 4_000, 6_000),
+                interval(6, i64::MAX - 10, i64::MAX),
+            ],
+            vec![interval(2, 0, 7_000), interval(1, 200, 300)],
+            vec![interval(2, 900, 300), interval(1, 2_000, 3_000)],
+            vec![interval(1, 2_000, 3_000), interval(3, -300, -100)],
+        ];
+        for (i, intervals) in cases.iter().enumerate() {
+            let speakers = SpeakerTimeline::new(intervals);
+            assert_eq!(speakers.ordered, i < 2);
+            for start in [i64::MIN, i64::MIN + 1, i64::MAX - 1, i64::MAX]
+                .into_iter()
+                .chain((-3_000..8_000).step_by(37))
+                .chain([
+                    450, 1_399, 1_400, 1_401, 2_499, 2_500, 2_501, 7_499, 7_500, 7_501,
+                ])
+            {
+                for width in [-5, 0, 1, 50, 900, 3_000] {
+                    let timed = word("", start, start.saturating_add(width));
+                    for cap in [None, Some(2)] {
+                        assert_eq!(
+                            best_speaker_for_word(&timed, speakers.candidates(&timed), cap),
+                            best_speaker_for_word(&timed, intervals, cap),
+                            "case={i} start={start} width={width} cap={cap:?}",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn two_hour_ordered_timeline_bounds_scoring_work() {
+        let intervals: Vec<_> = (0..1_800)
+            .map(|i| interval(1, i * 4_000, (i + 1) * 4_000))
+            .collect();
+        let speakers = SpeakerTimeline::new(&intervals);
+        let visits: usize = (0..18_000)
+            .map(|i| {
+                let t = i * 400;
+                speakers.candidates(&word("", t, t + 300)).len()
+            })
+            .sum();
+        assert_eq!(visits, 32_392); // Full scorer visited 32,400,000 intervals.
     }
 
     #[test]
