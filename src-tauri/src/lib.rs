@@ -5,6 +5,7 @@ pub mod engine;
 pub mod error;
 pub mod export;
 pub mod hardware;
+mod http;
 pub mod media;
 pub mod models;
 pub mod storage;

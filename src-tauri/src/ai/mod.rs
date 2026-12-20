@@ -111,10 +111,7 @@ pub enum SummaryEvent {
 /// # Errors
 /// Returns [`MeetupError::Ai`] if the HTTP client cannot be initialized.
 pub fn build_http_client() -> AppResult<reqwest::Client> {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .user_agent("meetup-desktop/0.1")
-        .build()
+    crate::http::client(Duration::from_secs(15))
         .map_err(|e| MeetupError::Ai(format!("не удалось создать HTTP-клиент: {e}")))
 }
 

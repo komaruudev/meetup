@@ -73,10 +73,7 @@ where
         Err(error) => return Err(error.into()),
     };
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(20))
-        .user_agent("meetup-desktop/0.1")
-        .build()
+    let client = crate::http::client(Duration::from_secs(20))
         .map_err(|e| MeetupError::Download(e.to_string()))?;
 
     let mut request = client.get(&catalog.url);
