@@ -364,6 +364,39 @@ mod tests {
     }
 
     #[test]
+    fn same_uuid_on_two_backends_is_unambiguous() -> anyhow::Result<()> {
+        let mut summary = sample_summary(1500);
+        let vk = summary
+            .devices
+            .first_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing fixture GPU"))?;
+        vk.id = "vulkan:example-uuid".into();
+        let other = ComputeDevice {
+            id: "cuda:example-uuid".into(),
+            name: "CUDA0".into(),
+            description: "same GPU".into(),
+            backend_kind: "cuda".into(),
+            is_discrete: true,
+            is_gpu: true,
+            vram_total_bytes: vk.vram_total_bytes,
+            vram_free_bytes: vk.vram_free_bytes,
+            registry_index: Some(2),
+        };
+        summary.devices.push(other);
+        let selected =
+            |id: &str| select_compute_device(&DevicePreference::Device(id.into()), 1, &summary);
+        assert_eq!(selected("cuda:example-uuid").registry_index, Some(2));
+        assert_eq!(selected("vulkan:example-uuid").backend, Backend::Vulkan);
+        assert_eq!(selected("example-uuid").backend, Backend::Vulkan);
+        #[cfg(windows)]
+        assert_eq!(
+            select_compute_device(&DevicePreference::Auto, 1, &summary).backend,
+            Backend::Cuda
+        );
+        Ok(())
+    }
+
+    #[test]
     fn explicit_cpu_never_uses_gpu() {
         let summary = sample_summary(8000);
         let resolved = select_compute_device(&DevicePreference::Cpu, 500 * 1024 * 1024, &summary);

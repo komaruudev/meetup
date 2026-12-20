@@ -402,6 +402,7 @@ impl EngineHandle {
                         WorkerMessage::UnloadModels => worker.unload_all(),
                         WorkerMessage::Shutdown(done) => {
                             // Drop models and their native contexts on their owning OS thread.
+                            drop(rx); // Reject any late asynchronous submission before acknowledging.
                             drop(worker);
                             if done.send(()).is_err() {
                                 tracing::debug!("shutdown acknowledgement receiver closed");
@@ -1294,6 +1295,14 @@ fn find_quietest_split(pcm: &[f32], lo: usize, hi: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_acknowledges_actual_worker_exit() -> anyhow::Result<()> {
+        let engine = EngineHandle::spawn()?;
+        assert!(engine.shutdown_confirmed(std::time::Duration::from_secs(2)));
+        assert!(engine.unload_models().is_err());
+        Ok(())
+    }
 
     #[test]
     fn cached_audio_needs_both_project_and_source() {
