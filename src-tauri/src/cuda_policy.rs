@@ -8,7 +8,7 @@ const READY: &str = "ready";
 const OFF: &str = "off";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Claim {
+pub enum Claim {
     Disabled,
     Armed,
     Recovered,
@@ -25,7 +25,7 @@ fn open(path: &Path) -> rusqlite::Result<Connection> {
     Ok(db)
 }
 
-pub(super) fn set(path: &Path, state: &str) -> rusqlite::Result<()> {
+pub fn set(path: &Path, state: &str) -> rusqlite::Result<()> {
     open(path)?.execute(
         "INSERT INTO cuda_guard(singleton,state) VALUES(1,?1)
          ON CONFLICT(singleton) DO UPDATE SET state=excluded.state",
@@ -34,14 +34,14 @@ pub(super) fn set(path: &Path, state: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
-pub(super) fn disable(path: &Path) -> rusqlite::Result<()> {
+pub fn disable(path: &Path) -> rusqlite::Result<()> {
     set(path, OFF)
 }
-pub(super) fn arm(path: &Path) -> rusqlite::Result<()> {
+pub fn arm(path: &Path) -> rusqlite::Result<()> {
     set(path, READY)
 }
 
-pub(super) fn claim(path: &Path, token: &str) -> rusqlite::Result<Claim> {
+pub fn claim(path: &Path, token: &str) -> rusqlite::Result<Claim> {
     let mut db = open(path)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let state: Option<String> = tx
@@ -66,7 +66,7 @@ pub(super) fn claim(path: &Path, token: &str) -> rusqlite::Result<Claim> {
     Ok(result)
 }
 
-pub(super) fn clean_exit(path: &Path, token: &str) -> rusqlite::Result<()> {
+pub fn clean_exit(path: &Path, token: &str) -> rusqlite::Result<()> {
     open(path)?.execute(
         "UPDATE cuda_guard SET state=?1 WHERE singleton=1 AND state=?2",
         params![READY, token],

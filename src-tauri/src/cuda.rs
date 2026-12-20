@@ -91,7 +91,10 @@ fn check_pack(dir: &Path) -> Result<(), Fault> {
     let mut components = [false; 4];
     for name in list.lines() {
         if name.is_empty()
-            || !name.ends_with(".dll")
+            || !Path::new(name)
+                .extension()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
             || !name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
@@ -157,8 +160,8 @@ fn register(cuda: bool) -> Result<(), Fault> {
 }
 
 /// Handle the two bounded native-probe modes before constructing any app state.
-/// A probe never opens the settings database or starts a WebView.
-pub(crate) fn probe_argument(arg: &std::ffi::OsStr) -> Option<ExitCode> {
+/// A probe never opens the settings database or starts a webview.
+pub fn probe_argument(arg: &std::ffi::OsStr) -> Option<ExitCode> {
     let want_cuda = if arg == PROBE_ARG {
         true
     } else if arg == BASE_ARG {
@@ -194,7 +197,7 @@ fn wait_probe(child: &mut Child, budget: Duration) -> Result<(), Fault> {
                             match child.try_wait() {
                                 Ok(Some(_)) => break,
                                 Ok(None) if grace.elapsed() < Duration::from_secs(1) => {
-                                    std::thread::sleep(Duration::from_millis(10))
+                                    std::thread::sleep(Duration::from_millis(10));
                                 }
                                 _ => {
                                     tracing::warn!("CUDA probe termination still pending");
@@ -252,7 +255,7 @@ fn ownership(dir: &Path) -> Result<fs::File, Fault> {
     Ok(file)
 }
 
-pub(crate) struct Control {
+pub struct Control {
     // All access to the persisted intent belongs to a single live GUI process.
     // The OS automatically releases this kernel lock on process death.
     owner: Result<fs::File, Fault>,
@@ -264,7 +267,7 @@ pub(crate) struct Control {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Status {
+pub struct Status {
     configurable: bool,
     requested: bool,
     active: bool,
@@ -273,9 +276,21 @@ pub(crate) struct Status {
 
 impl Control {
     pub(crate) fn start(dir: &Path) -> io::Result<Self> {
+        Self::start_with(dir, SUPPORTED, probe, register, || {
+            transcribe_cpp::backend_available(Backend::Cpu)
+        })
+    }
+
+    fn start_with(
+        dir: &Path,
+        supported: bool,
+        probe_child: impl FnOnce() -> Result<(), Fault>,
+        register_main: impl Fn(bool) -> Result<(), Fault>,
+        cpu_registered: impl FnOnce() -> bool,
+    ) -> io::Result<Self> {
         let db = dir.join("cuda-guard.sqlite");
         let token = uuid::Uuid::new_v4().to_string();
-        let owner = if SUPPORTED {
+        let owner = if supported {
             ownership(dir)
         } else {
             Err(Fault::Unsupported)
@@ -291,7 +306,7 @@ impl Control {
             fault: None,
         };
         let try_cuda = match claim {
-            Ok(policy::Claim::Armed) => match probe() {
+            Ok(policy::Claim::Armed) => match probe_child() {
                 Ok(()) => true,
                 Err(fault) => {
                     state.fault = Some(fault);
@@ -308,17 +323,17 @@ impl Control {
             }
             Ok(policy::Claim::Disabled) => false,
         };
-        match register(try_cuda) {
+        match register_main(try_cuda) {
             Ok(()) => {
                 state.active = try_cuda;
                 state.requested = try_cuda;
             }
             Err(fault @ (Fault::Package | Fault::Unsupported)) if try_cuda => {
                 // The pack disappeared between the probe and registration; no provider was touched.
-                register(false).map_err(io::Error::other)?;
+                register_main(false).map_err(io::Error::other)?;
                 state.fault = Some(fault);
             }
-            Err(fault) if try_cuda && transcribe_cpp::backend_available(Backend::Cpu) => {
+            Err(fault) if try_cuda && cpu_registered() => {
                 state.fault = Some(fault);
             }
             Err(fault) => return Err(io::Error::other(fault)),
@@ -336,7 +351,7 @@ impl Control {
         })
     }
 
-    fn snapshot(&self, state: &State) -> Status {
+    fn snapshot(&self, state: State) -> Status {
         Status {
             configurable: self.owner.is_ok(),
             requested: state.requested,
@@ -347,7 +362,7 @@ impl Control {
 
     fn status(&self) -> Status {
         self.snapshot(
-            &self
+            *self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
@@ -360,14 +375,16 @@ impl Control {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.requested == enable && state.fault.is_none() {
-            return self.snapshot(&state);
+            return self.snapshot(*state);
         }
         let result = self.set_preference(enable, state.active, probe);
         if result != Err(Fault::Storage) {
             state.requested = enable && result.is_ok();
         }
         state.fault = result.err();
-        self.snapshot(&state)
+        let updated = *state;
+        drop(state);
+        self.snapshot(updated)
     }
 
     fn set_preference(
@@ -395,6 +412,7 @@ impl Control {
                 policy::arm(&self.db)
             }
             .map_err(|_| Fault::Storage)?;
+            drop(closing); // Covers publication; never release before the SQLite commit.
         }
         Ok(())
     }
@@ -417,14 +435,14 @@ impl Control {
 }
 
 #[tauri::command]
-pub(crate) async fn get_cuda_status(app: tauri::AppHandle) -> Result<Status, CommandError> {
+pub async fn get_cuda_status(app: tauri::AppHandle) -> Result<Status, CommandError> {
     tauri::async_runtime::spawn_blocking(move || app.state::<Control>().status())
         .await
         .map_err(|_| CommandError::new("cuda", Fault::Process.to_string()))
 }
 
 #[tauri::command]
-pub(crate) async fn set_cuda_enabled(
+pub async fn set_cuda_enabled(
     app: tauri::AppHandle,
     enabled: bool,
 ) -> Result<Status, CommandError> {
@@ -559,6 +577,64 @@ mod tests {
         assert_eq!(policy::claim(&ctrl.db, "first")?, policy::Claim::Armed);
         drop(ctrl);
         assert!(ownership(dir.path()).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn simulated_driver_crash_child() -> anyhow::Result<()> {
+        if let Some(root) = std::env::var_os("MEETUP_TEST_CUDA_CRASH_DIR") {
+            Control::start_with(
+                Path::new(&root),
+                true,
+                || Ok(()),
+                |cuda| {
+                    if cuda {
+                        std::process::exit(76);
+                    }
+                    Ok(())
+                },
+                || false,
+            )?;
+            anyhow::bail!("test subprocess did not enter CUDA registration");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn process_death_during_host_registration_starts_cleanly_without_cuda() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        policy::arm(&dir.path().join("cuda-guard.sqlite"))?;
+        let mut child = Command::new(std::env::current_exe()?)
+            .args(["--exact", "cuda::tests::simulated_driver_crash_child"])
+            .env("MEETUP_TEST_CUDA_CRASH_DIR", dir.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        assert_eq!(
+            wait_probe(&mut child, Duration::from_secs(8)),
+            Err(Fault::Process)
+        );
+        assert_eq!(child.try_wait()?.and_then(|s| s.code()), Some(76));
+        let probed = Cell::new(false);
+        let mode = Cell::new(None);
+        let recovered = Control::start_with(
+            dir.path(),
+            true,
+            || {
+                probed.set(true);
+                Ok(())
+            },
+            |cuda| {
+                mode.set(Some(cuda));
+                Ok(())
+            },
+            || true,
+        )?;
+        assert!(!probed.get());
+        assert_eq!(mode.get(), Some(false));
+        let snap = recovered.status();
+        assert!(!snap.active && !snap.requested);
+        assert!(snap.notice.is_some());
         Ok(())
     }
 
