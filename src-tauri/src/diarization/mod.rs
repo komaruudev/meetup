@@ -52,35 +52,47 @@ pub fn align_words_to_speakers(
 const NEAREST_MS: i64 = 1_500;
 
 /// Borrowed once per ASR pass; interval order remains the tie breaker.
-pub(crate) struct SpeakerTimeline<'a> {
-    intervals: &'a [SpeakerInterval],
-    ordered: bool,
+pub(crate) enum SpeakerTimeline<'a> {
+    Ordered(&'a [SpeakerInterval]),
+    Runs(Vec<&'a [SpeakerInterval]>),
+    Full(&'a [SpeakerInterval]),
 }
 
 impl<'a> SpeakerTimeline<'a> {
     pub(crate) fn new(intervals: &'a [SpeakerInterval]) -> Self {
-        let ordered = intervals.iter().all(|iv| iv.start_ms <= iv.end_ms)
-            && intervals.windows(2).all(|pair| {
-                matches!(pair, [left, right]
-                    if left.start_ms <= right.start_ms && left.end_ms <= right.end_ms)
-            });
-        Self { intervals, ordered }
+        // The native diarizer emits one ordered run per speaker. SQLite normally
+        // supplies a single chronological run. Never reorder native ties.
+        const MAX_RUNS: usize = 16;
+        if intervals.iter().any(|iv| iv.end_ms < iv.start_ms) {
+            return Self::Full(intervals);
+        }
+        let mut runs = intervals.chunk_by(|a, b| a.start_ms <= b.start_ms && a.end_ms <= b.end_ms);
+        let (Some(first), Some(second)) = (runs.next(), runs.next()) else {
+            return Self::Ordered(intervals);
+        };
+        let mut groups = vec![first, second];
+        for run in runs {
+            if groups.len() >= MAX_RUNS {
+                // Arbitrarily shuffled input: the exact scan beats many tiny searches.
+                return Self::Full(intervals);
+            }
+            groups.push(run);
+        }
+        Self::Runs(groups)
     }
 
-    fn candidates(&self, word: &TimedWord) -> &[SpeakerInterval] {
-        if !self.ordered {
-            // Nested, reversed or unordered intervals still use the exact full scorer.
-            return self.intervals;
-        }
-        let earliest = word.start_ms.saturating_sub(NEAREST_MS);
-        let latest = word
-            .end_ms
-            .max(word.start_ms.saturating_add(1))
-            .saturating_add(NEAREST_MS);
-        let lo = self.intervals.partition_point(|iv| iv.end_ms < earliest);
-        let hi = self.intervals.partition_point(|iv| iv.start_ms <= latest);
-        // Keep both exact 1.5 s boundaries and original order for ties.
-        self.intervals.get(lo..hi).unwrap_or(self.intervals)
+    fn candidate_sets<'w>(
+        &'w self,
+        word: &'w TimedWord,
+    ) -> impl Iterator<Item = &'a [SpeakerInterval]> + Clone + 'w {
+        let (single, runs): (_, &[_]) = match self {
+            Self::Ordered(intervals) => (Some(nearby(intervals, word)), &[]),
+            Self::Runs(groups) => (None, groups.as_slice()),
+            Self::Full(intervals) => (Some(*intervals), &[]),
+        };
+        single
+            .into_iter()
+            .chain(runs.iter().map(move |group| nearby(group, word)))
     }
 
     pub(crate) fn align_owned(
@@ -90,18 +102,31 @@ impl<'a> SpeakerTimeline<'a> {
     ) -> Vec<DialogueSegment> {
         let max_spk = max_speakers_hint.and_then(|v| i32::try_from(v).ok());
         for word in &mut words {
-            word.speaker_id = best_speaker_for_word(word, self.candidates(word), max_spk);
+            word.speaker_id =
+                best_speaker_for_word(word, self.candidate_sets(word).flatten(), max_spk);
         }
         apply_hysteresis_smoothing(&mut words, HYSTERESIS_MS);
         group_owned_words(words.into_iter())
     }
 }
 
+fn nearby<'a>(intervals: &'a [SpeakerInterval], word: &TimedWord) -> &'a [SpeakerInterval] {
+    let earliest = word.start_ms.saturating_sub(NEAREST_MS);
+    let latest = word
+        .end_ms
+        .max(word.start_ms.saturating_add(1))
+        .saturating_add(NEAREST_MS);
+    let lo = intervals.partition_point(|iv| iv.end_ms < earliest);
+    let hi = intervals.partition_point(|iv| iv.start_ms <= latest);
+    // Keep both exact 1.5 s boundaries and original order for ties.
+    intervals.get(lo..hi).unwrap_or(intervals)
+}
+
 /// Choose the speaker with maximum temporal overlap (tie-broken by `IoU`, then interval order).
 /// Falls back to the nearest interval within 1.5 s if the word falls in a slight boundary gap.
-fn best_speaker_for_word(
+fn best_speaker_for_word<'a>(
     word: &TimedWord,
-    intervals: &[SpeakerInterval],
+    intervals: impl Iterator<Item = &'a SpeakerInterval> + Clone,
     max_speakers: Option<i32>,
 ) -> i32 {
     let w_start = word.start_ms;
@@ -115,7 +140,8 @@ fn best_speaker_for_word(
     let mut best_overlap = 0_u64;
     let mut best_union = u64::MAX;
 
-    for iv in intervals {
+    // Only the iterator cursor is copied; interval data remains borrowed.
+    for iv in intervals.clone() {
         let spk = clamp_speaker_id(iv.speaker_id, max_speakers);
         let iv_start = iv.start_ms;
         let iv_end = iv.end_ms.max(iv.start_ms.saturating_add(1));
@@ -299,7 +325,13 @@ mod tests {
         ];
         for (i, intervals) in cases.iter().enumerate() {
             let speakers = SpeakerTimeline::new(intervals);
-            assert_eq!(speakers.ordered, i < 2);
+            if i < 2 {
+                assert!(matches!(speakers, SpeakerTimeline::Ordered(_)));
+            } else if i == 3 {
+                assert!(matches!(speakers, SpeakerTimeline::Full(_)));
+            } else {
+                assert!(matches!(speakers, SpeakerTimeline::Runs(_)));
+            }
             for start in [i64::MIN, i64::MIN + 1, i64::MAX - 1, i64::MAX]
                 .into_iter()
                 .chain((-3_000..8_000).step_by(37))
@@ -311,8 +343,12 @@ mod tests {
                     let timed = word("", start, start.saturating_add(width));
                     for cap in [None, Some(2)] {
                         assert_eq!(
-                            best_speaker_for_word(&timed, speakers.candidates(&timed), cap),
-                            best_speaker_for_word(&timed, intervals, cap),
+                            best_speaker_for_word(
+                                &timed,
+                                speakers.candidate_sets(&timed).flatten(),
+                                cap
+                            ),
+                            best_speaker_for_word(&timed, intervals.iter(), cap),
                             "case={i} start={start} width={width} cap={cap:?}",
                         );
                     }
@@ -330,10 +366,57 @@ mod tests {
         let visits: usize = (0..18_000)
             .map(|i| {
                 let t = i * 400;
-                speakers.candidates(&word("", t, t + 300)).len()
+                speakers
+                    .candidate_sets(&word("", t, t + 300))
+                    .map(<[_]>::len)
+                    .sum::<usize>()
             })
             .sum();
         assert_eq!(visits, 32_392); // Full scorer visited 32,400,000 intervals.
+    }
+
+    #[test]
+    fn native_speaker_major_output_is_bounded_without_reordering_ties() {
+        let intervals: Vec<_> = (0..4)
+            .flat_map(|speaker| {
+                (speaker..1_800).step_by(4).map(move |i| {
+                    let t = i64::from(i);
+                    interval(speaker + 1, t * 4_000, (t + 1) * 4_000)
+                })
+            })
+            .collect();
+        let speakers = SpeakerTimeline::new(&intervals);
+        assert!(matches!(&speakers, SpeakerTimeline::Runs(groups) if groups.len() == 4));
+        let visits: usize = (0..18_000)
+            .map(|i| {
+                let time = i * 400;
+                speakers
+                    .candidate_sets(&word("", time, time + 300))
+                    .map(<[_]>::len)
+                    .sum::<usize>()
+            })
+            .sum();
+        assert_eq!(visits, 32_392);
+
+        let overlapping = [
+            interval(3, 5_000, 6_000),
+            interval(3, 7_000, 8_000),
+            interval(1, 5_000, 6_000),
+            interval(1, 7_000, 8_000),
+        ];
+        let speakers = SpeakerTimeline::new(&overlapping);
+        for (start, end) in [(5_100, 5_200), (6_400, 6_600)] {
+            let w = word("", start, end);
+            assert_eq!(
+                best_speaker_for_word(&w, speakers.candidate_sets(&w).flatten(), None),
+                3
+            );
+        }
+        let shuffled: Vec<_> = (0..32).rev().map(|t| interval(1, t, t)).collect();
+        assert!(matches!(
+            SpeakerTimeline::new(&shuffled),
+            SpeakerTimeline::Full(_)
+        ));
     }
 
     #[test]
