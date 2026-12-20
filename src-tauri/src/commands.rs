@@ -98,6 +98,14 @@ impl AppState {
         job
     }
 
+    pub(crate) fn stop_native_session(&self) -> bool {
+        if self.cancel_active_job() {
+            tracing::debug!("requested native cancellation before closing CUDA session");
+        }
+        self.engine
+            .shutdown_confirmed(std::time::Duration::from_secs(2))
+    }
+
     fn cancel_active_job(&self) -> bool {
         let guard = self
             .active_job

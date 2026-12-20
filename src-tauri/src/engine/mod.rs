@@ -362,6 +362,7 @@ enum WorkerMessage {
         reply: tokio::sync::oneshot::Sender<bool>,
     },
     UnloadModels,
+    Shutdown(mpsc::SyncSender<()>),
 }
 
 /// Lightweight handle to the dedicated GGML inference worker thread.
@@ -399,6 +400,14 @@ impl EngineHandle {
                             }
                         }
                         WorkerMessage::UnloadModels => worker.unload_all(),
+                        WorkerMessage::Shutdown(done) => {
+                            // Drop models and their native contexts on their owning OS thread.
+                            drop(worker);
+                            if done.send(()).is_err() {
+                                tracing::debug!("shutdown acknowledgement receiver closed");
+                            }
+                            break;
+                        }
                     }
                 }
             })
@@ -407,6 +416,13 @@ impl EngineHandle {
             })?;
 
         Ok(Self { tx })
+    }
+
+    /// Acknowledge only after queued native work and all model destructors completed.
+    /// A stalled driver or a disconnected worker must not certify a clean CUDA session.
+    pub(crate) fn shutdown_confirmed(&self, budget: std::time::Duration) -> bool {
+        let (done, receiver) = mpsc::sync_channel(1);
+        self.tx.send(WorkerMessage::Shutdown(done)).is_ok() && receiver.recv_timeout(budget).is_ok()
     }
 
     /// Enqueue a transcription job on the dedicated inference thread.

@@ -39,6 +39,8 @@ enum Fault {
     Recovered,
     #[error("не удалось загрузить вычислительные модули из папки приложения")]
     Load,
+    #[error("настройку CUDA можно изменить в первом открытом окне приложения")]
+    Secondary,
 }
 
 impl Fault {
@@ -53,6 +55,7 @@ impl Fault {
             Self::Storage => 25,
             Self::Recovered => 26,
             Self::Process => 27,
+            Self::Secondary => 28,
         }
     }
 
@@ -186,8 +189,18 @@ fn wait_probe(child: &mut Child, budget: Duration) -> Result<(), Fault> {
                 };
                 match child.kill() {
                     Ok(()) => {
-                        if let Err(e) = child.wait() {
-                            tracing::warn!(%e, "could not reap CUDA probe");
+                        let grace = Instant::now();
+                        loop {
+                            match child.try_wait() {
+                                Ok(Some(_)) => break,
+                                Ok(None) if grace.elapsed() < Duration::from_secs(1) => {
+                                    std::thread::sleep(Duration::from_millis(10))
+                                }
+                                _ => {
+                                    tracing::warn!("CUDA probe termination still pending");
+                                    break;
+                                }
+                            }
                         }
                     }
                     Err(e) => tracing::warn!(%e, "could not terminate CUDA probe"),
@@ -224,7 +237,26 @@ struct State {
     fault: Option<Fault>,
 }
 
+fn ownership(dir: &Path) -> Result<fs::File, Fault> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("cuda-session.lock"))
+        .map_err(|_| Fault::Storage)?;
+    file.try_lock().map_err(|err| match err {
+        fs::TryLockError::WouldBlock => Fault::Secondary,
+        fs::TryLockError::Error(_) => Fault::Storage,
+    })?;
+    Ok(file)
+}
+
 pub(crate) struct Control {
+    // All access to the persisted intent belongs to a single live GUI process.
+    // The OS automatically releases this kernel lock on process death.
+    owner: Result<fs::File, Fault>,
+    closing: Mutex<bool>,
     db: PathBuf,
     token: String,
     state: Mutex<State>,
@@ -233,7 +265,7 @@ pub(crate) struct Control {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Status {
-    supported: bool,
+    configurable: bool,
     requested: bool,
     active: bool,
     notice: Option<String>,
@@ -243,10 +275,15 @@ impl Control {
     pub(crate) fn start(dir: &Path) -> io::Result<Self> {
         let db = dir.join("cuda-guard.sqlite");
         let token = uuid::Uuid::new_v4().to_string();
-        let claim = if SUPPORTED {
-            policy::claim(&db, &token).map_err(|_| Fault::Storage)
+        let owner = if SUPPORTED {
+            ownership(dir)
         } else {
-            Ok(policy::Claim::Disabled)
+            Err(Fault::Unsupported)
+        };
+        let claim = match &owner {
+            Ok(_) => policy::claim(&db, &token).map_err(|_| Fault::Storage),
+            Err(Fault::Unsupported) => Ok(policy::Claim::Disabled),
+            Err(fault) => Err(*fault),
         };
         let mut state = State {
             requested: false,
@@ -291,15 +328,17 @@ impl Control {
             state.fault = Some(Fault::Storage);
         }
         Ok(Self {
+            closing: Mutex::new(false),
+            owner,
             db,
             token,
             state: Mutex::new(state),
         })
     }
 
-    fn snapshot(state: &State) -> Status {
+    fn snapshot(&self, state: &State) -> Status {
         Status {
-            supported: SUPPORTED,
+            configurable: self.owner.is_ok(),
             requested: state.requested,
             active: state.active,
             notice: state.fault.map(|fault| fault.to_string()),
@@ -307,7 +346,7 @@ impl Control {
     }
 
     fn status(&self) -> Status {
-        Self::snapshot(
+        self.snapshot(
             &self
                 .state
                 .lock()
@@ -321,14 +360,14 @@ impl Control {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.requested == enable && state.fault.is_none() {
-            return Self::snapshot(&state);
+            return self.snapshot(&state);
         }
         let result = self.set_preference(enable, state.active, probe);
         if result != Err(Fault::Storage) {
             state.requested = enable && result.is_ok();
         }
         state.fault = result.err();
-        Self::snapshot(&state)
+        self.snapshot(&state)
     }
 
     fn set_preference(
@@ -337,10 +376,19 @@ impl Control {
         active: bool,
         verify: impl FnOnce() -> Result<(), Fault>,
     ) -> Result<(), Fault> {
+        self.owner.as_ref().map_err(|fault| *fault)?;
         // Never run third-party native code unless the previous choice was durably disarmed.
         policy::disable(&self.db).map_err(|_| Fault::Storage)?;
         if enable {
             verify()?;
+            // Serialize publication, not the potentially slow native probe, with app exit.
+            let closing = self
+                .closing
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *closing {
+                return Err(Fault::Process);
+            }
             if active {
                 policy::set(&self.db, &self.token)
             } else {
@@ -351,12 +399,16 @@ impl Control {
         Ok(())
     }
 
-    pub(crate) fn clean_exit(&self) {
-        let state = self
-            .state
+    pub(crate) fn clean_exit(&self, worker_stopped: impl FnOnce() -> bool) {
+        *self
+            .closing
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.requested && state.active {
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        // A probe in progress disarmed its old intent. Do not wait on a stalled driver.
+        let Ok(state) = self.state.try_lock() else {
+            return;
+        };
+        if state.requested && state.active && worker_stopped() {
             if let Err(err) = policy::clean_exit(&self.db, &self.token) {
                 tracing::warn!(%err, "CUDA remains disarmed after shutdown");
             }
@@ -386,9 +438,11 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
-    fn testing_control(path: PathBuf) -> Control {
+    fn testing_control(path: PathBuf, owner: fs::File) -> Control {
         Control {
             db: path,
+            owner: Ok(owner),
+            closing: Mutex::new(false),
             token: "session".into(),
             state: Mutex::new(State {
                 requested: false,
@@ -401,14 +455,14 @@ mod tests {
     #[test]
     fn failed_probe_leaves_disk_off_and_refuses_unwritable_storage() -> anyhow::Result<()> {
         let d = tempfile::tempdir()?;
-        let ctrl = testing_control(d.path().join("guard.db"));
+        let ctrl = testing_control(d.path().join("guard.db"), tempfile::tempfile()?);
         policy::arm(&ctrl.db)?;
         assert_eq!(
             ctrl.set_preference(true, false, || Err(Fault::Device)),
             Err(Fault::Device)
         );
         assert_eq!(policy::claim(&ctrl.db, "next")?, policy::Claim::Disabled);
-        let invalid = testing_control(d.path().to_path_buf());
+        let invalid = testing_control(d.path().to_path_buf(), tempfile::tempfile()?);
         let called = Cell::new(false);
         assert_eq!(
             invalid.set_preference(true, false, || {
@@ -424,12 +478,30 @@ mod tests {
     #[test]
     fn failed_second_launch_cannot_rearm_or_require_a_retry() -> anyhow::Result<()> {
         let d = tempfile::tempdir()?;
-        let ctrl = testing_control(d.path().join("guard.db"));
+        let ctrl = testing_control(d.path().join("guard.db"), tempfile::tempfile()?);
         ctrl.set_preference(true, false, || Ok(()))?;
         assert_eq!(policy::claim(&ctrl.db, "next")?, policy::Claim::Armed);
         // The helper or host dies here with a newly broken driver.
         assert_eq!(policy::claim(&ctrl.db, "third")?, policy::Claim::Recovered);
         assert_eq!(policy::claim(&ctrl.db, "fourth")?, policy::Claim::Disabled);
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_native_shutdown_stays_disarmed() -> anyhow::Result<()> {
+        let d = tempfile::tempdir()?;
+        let ctrl = testing_control(d.path().join("guard.db"), tempfile::tempfile()?);
+        ctrl.set_preference(true, true, || Ok(()))?;
+        {
+            let mut s = ctrl
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            s.active = true;
+            s.requested = true;
+        }
+        ctrl.clean_exit(|| false);
+        assert_eq!(policy::claim(&ctrl.db, "later")?, policy::Claim::Recovered);
         Ok(())
     }
 
@@ -464,6 +536,45 @@ mod tests {
         if std::env::var_os("MEETUP_TIMEOUT_TEST_CHILD").is_some() {
             std::thread::sleep(Duration::from_secs(8));
         }
+    }
+
+    #[test]
+    fn concurrent_instance_cannot_claim_or_change_cuda() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let owner = ownership(dir.path())?;
+        let ctrl = testing_control(dir.path().join("guard.db"), owner);
+        let mut secondary = testing_control(dir.path().join("guard.db"), tempfile::tempfile()?);
+        secondary.owner = ownership(dir.path());
+        assert_eq!(secondary.owner.as_ref().err(), Some(&Fault::Secondary));
+        ctrl.set_preference(true, false, || Ok(()))?;
+        let called = Cell::new(false);
+        assert_eq!(
+            secondary.set_preference(false, false, || {
+                called.set(true);
+                Ok(())
+            }),
+            Err(Fault::Secondary)
+        );
+        assert!(!called.get());
+        assert_eq!(policy::claim(&ctrl.db, "first")?, policy::Claim::Armed);
+        drop(ctrl);
+        assert!(ownership(dir.path()).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn closing_during_probe_does_not_publish_success() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ctrl = testing_control(dir.path().join("guard.db"), tempfile::tempfile()?);
+        assert_eq!(
+            ctrl.set_preference(true, false, || {
+                ctrl.clean_exit(|| true);
+                Ok(())
+            }),
+            Err(Fault::Process)
+        );
+        assert_eq!(policy::claim(&ctrl.db, "future")?, policy::Claim::Disabled);
+        Ok(())
     }
 
     #[test]

@@ -32,7 +32,7 @@ import type {
 import { SUPPORTED_MEDIA_EXTENSIONS } from "./format";
 
 export interface CudaStatus {
-  supported: boolean;
+  configurable: boolean;
   requested: boolean;
   active: boolean;
   notice: string | null;

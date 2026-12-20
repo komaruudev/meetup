@@ -155,7 +155,11 @@ pub fn run() {
         Ok(app) => app.run(|handle, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 if let Some(cuda) = handle.try_state::<cuda::Control>() {
-                    cuda.clean_exit();
+                    cuda.clean_exit(|| {
+                        handle
+                            .try_state::<AppState>()
+                            .is_some_and(|s| s.stop_native_session())
+                    });
                 }
             }
         }),
