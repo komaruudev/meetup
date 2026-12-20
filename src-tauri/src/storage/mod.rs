@@ -1490,6 +1490,27 @@ impl Storage {
         self.save_owned_project_summary(record.clone())
     }
 
+    /// Read the title and saved Markdown in one SQLite snapshot, without decoding transcripts.
+    ///
+    /// # Errors
+    /// Returns an error when the project or its saved summary is missing or the query fails.
+    pub(crate) fn saved_summary_for_export(&self, project_id: &str) -> AppResult<(String, String)> {
+        let conn = self.connect()?;
+        let (title, content) = conn
+            .query_row(
+                "SELECT p.title, s.content_md FROM projects p
+                 LEFT JOIN project_summaries s ON s.project_id = p.id WHERE p.id = ?1",
+                [project_id],
+                |row| Ok((row.get(0)?, row.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| MeetupError::InvalidInput("проект не найден".into()))?;
+        let content = content.ok_or_else(|| {
+            MeetupError::InvalidInput("в проекте ещё нет сгенерированного AI-резюме".into())
+        })?;
+        Ok((title, content))
+    }
+
     /// Save an owned generation result without duplicating its Markdown.
     ///
     /// # Errors
@@ -1725,6 +1746,44 @@ mod tests {
             current.first().map(|pass| pass.params_summary.as_str()),
             Some("third.gguf")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn saved_summary_export_only_reads_the_requested_title_and_markdown() -> AppResult<()> {
+        let dir = tempfile::tempdir()?;
+        let storage = Storage::open(dir.path().join("test.db"), dir.path().join("models"))?;
+        let first = storage.create_project("first", "a.mp4", 1000, None, None, None)?;
+        let second = storage.create_project("second", "b.mp4", 1000, None, None, None)?;
+        let saved = storage.save_owned_project_summary(ProjectSummaryRecord {
+            project_id: first.id,
+            model_name: "test".into(),
+            preset: "technical".into(),
+            include_extra_passes: false,
+            custom_instructions: None,
+            content_md: "# saved".into(),
+            created_at: 1,
+            updated_at: 1,
+        })?;
+        storage.save_transcript_pass(&saved.project_id, 2, "extra", "test", &[])?;
+        // This unrelated history must not be read when exporting an already saved summary.
+        storage.connect()?.execute(
+            "UPDATE transcript_passes SET segments_json = 'invalid' WHERE project_id = ?1",
+            [&saved.project_id],
+        )?;
+        storage.rename_project(&saved.project_id, "new title")?;
+        assert_eq!(
+            storage.saved_summary_for_export(&saved.project_id)?,
+            ("new title".into(), saved.content_md)
+        );
+        assert!(matches!(
+            storage.saved_summary_for_export(&second.id),
+            Err(MeetupError::InvalidInput(message)) if message == "в проекте ещё нет сгенерированного AI-резюме"
+        ));
+        assert!(matches!(
+            storage.saved_summary_for_export("no such project"),
+            Err(MeetupError::InvalidInput(message)) if message == "проект не найден"
+        ));
         Ok(())
     }
 

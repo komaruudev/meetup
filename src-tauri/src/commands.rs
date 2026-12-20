@@ -1429,17 +1429,8 @@ pub async fn export_summary(
 ) -> CmdResult<()> {
     let storage = state.storage.clone();
     let rendered = tokio::task::spawn_blocking(move || -> AppResult<String> {
-        let detail = storage
-            .get_project(&project_id)?
-            .ok_or_else(|| MeetupError::InvalidInput("проект не найден".to_string()))?;
-        let summary = detail.ai_summary.ok_or_else(|| {
-            MeetupError::InvalidInput("в проекте ещё нет сгенерированного AI-резюме".to_string())
-        })?;
-        Ok(export_summary_text(
-            &detail.summary.title,
-            &summary.content_md,
-            format,
-        ))
+        let (title, markdown) = storage.saved_summary_for_export(&project_id)?;
+        Ok(export_summary_text(&title, &markdown, format))
     })
     .await
     .map_err(|e| CommandError::new("runtime", e.to_string()))?
