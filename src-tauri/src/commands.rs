@@ -278,12 +278,10 @@ pub async fn save_settings(
             .await
             .map_err(MeetupError::from)?;
     }
-    tokio::task::spawn_blocking(move || {
-        storage.save_settings(&settings)?;
-        Ok(settings)
-    })
-    .await
-    .map_err(|e| CommandError::new("runtime", e.to_string()))?
+    tokio::task::spawn_blocking(move || storage.save_settings(settings))
+        .await
+        .map_err(|e| CommandError::new("runtime", e.to_string()))?
+        .map_err(CommandError::from)
 }
 
 /// # Errors

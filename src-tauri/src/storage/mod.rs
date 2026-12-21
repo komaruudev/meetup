@@ -439,15 +439,22 @@ impl Storage {
     ///
     /// # Errors
     /// Returns an error if SQLite or JSON serialization fails.
-    pub fn save_settings(&self, settings: &AppSettings) -> AppResult<()> {
+    pub fn save_settings(&self, mut settings: AppSettings) -> AppResult<AppSettings> {
         let conn = self.connect()?;
-        let json = serde_json::to_string(settings)?;
+        // Keep the default location implicit on disk: a copied portable profile immediately
+        // finds its own data/models, even if the old machine/path still exists.
+        let default_path = (Path::new(&settings.models_dir) == self.default_models_dir)
+            .then(|| std::mem::take(&mut settings.models_dir));
+        let json = serde_json::to_string(&settings)?;
         conn.execute(
             "INSERT INTO settings (key, value_json) VALUES ('app_settings', ?1)
              ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
             params![json],
         )?;
-        Ok(())
+        if let Some(default_path) = default_path {
+            settings.models_dir = default_path;
+        }
+        Ok(settings)
     }
 
     /// Load OpenAI-compatible AI provider settings (with optional empty `api_key`).
@@ -2433,7 +2440,7 @@ mod tests {
         let mut settings = storage.load_settings()?;
         settings.diarization_enabled = false;
         settings.vocab_boost_strength = 0.9;
-        storage.save_settings(&settings)?;
+        storage.save_settings(settings)?;
         let reloaded = storage.load_settings()?;
         assert!(!reloaded.diarization_enabled);
         assert!((reloaded.vocab_boost_strength - 0.9).abs() < 1e-5);

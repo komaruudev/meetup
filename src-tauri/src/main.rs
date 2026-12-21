@@ -9,6 +9,5 @@ fn main() -> std::process::ExitCode {
     {
         return code;
     }
-    meetup_lib::run();
-    std::process::ExitCode::SUCCESS
+    meetup_lib::run()
 }

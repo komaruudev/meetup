@@ -18,6 +18,7 @@ use crate::{cuda_policy as policy, error::CommandError};
 const SUPPORTED: bool = cfg!(all(windows, feature = "cuda"));
 const PROBE_ARG: &str = "--meetup-probe-cuda";
 const BASE_ARG: &str = "--meetup-probe-base";
+const VULKAN_ARG: &str = "--meetup-probe-vulkan";
 const CUDA_PACK: &str = "meetup-cuda-dlls.txt";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -41,6 +42,8 @@ enum Fault {
     Load,
     #[error("настройку CUDA можно изменить в первом открытом окне приложения")]
     Secondary,
+    #[error("не найдено доступное устройство Vulkan")]
+    VulkanDevice,
 }
 
 impl Fault {
@@ -56,6 +59,7 @@ impl Fault {
             Self::Recovered => 26,
             Self::Process => 27,
             Self::Secondary => 28,
+            Self::VulkanDevice => 29,
         }
     }
 
@@ -143,25 +147,36 @@ fn register(cuda: bool) -> Result<(), Fault> {
     if !transcribe_cpp::backend_available(Backend::Cpu) {
         return Err(Fault::Load);
     }
-    if cuda
-        && (!SUPPORTED
-            || !transcribe_cpp::backend_available(Backend::Cuda)
-            || !transcribe_cpp::devices().iter().any(|d| {
-                d.kind == "cuda"
-                    && matches!(
-                        d.device_type,
-                        transcribe_cpp::DeviceType::Gpu | transcribe_cpp::DeviceType::Igpu
-                    )
-            }))
+    if cuda && (!SUPPORTED || !transcribe_cpp::backend_available(Backend::Cuda) || !has_gpu("cuda"))
     {
         return Err(Fault::Device);
     }
     Ok(())
 }
 
-/// Handle the two bounded native-probe modes before constructing any app state.
+fn has_gpu(backend: &str) -> bool {
+    transcribe_cpp::devices().iter().any(|device| {
+        device.kind == backend
+            && matches!(
+                device.device_type,
+                transcribe_cpp::DeviceType::Gpu | transcribe_cpp::DeviceType::Igpu
+            )
+    })
+}
+
+/// Handle native-probe modes before constructing any app state.
 /// A probe never opens the settings database or starts a webview.
 pub fn probe_argument(arg: &std::ffi::OsStr) -> Option<ExitCode> {
+    if arg == VULKAN_ARG {
+        let result = register(false).and_then(|()| {
+            if has_gpu("vulkan") {
+                Ok(())
+            } else {
+                Err(Fault::VulkanDevice)
+            }
+        });
+        return Some(result.map_or_else(|e| ExitCode::from(e.code()), |()| ExitCode::SUCCESS));
+    }
     let want_cuda = if arg == PROBE_ARG {
         true
     } else if arg == BASE_ARG {
