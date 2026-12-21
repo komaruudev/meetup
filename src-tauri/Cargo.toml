@@ -1,6 +1,6 @@
 [package]
 name = "meetup"
-version = "0.1.0"
+version = "0.2.0"
 description = "meetup. — локальная расшифровка видео митапов и разделение спикеров"
 license = "MIT"
 repository = "https://github.com/komaruudev/meetup"

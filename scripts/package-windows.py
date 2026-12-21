@@ -1,4 +1,4 @@
-"""Build Windows NSIS testers with an audited, app-local GGML runtime (Python 3.11+)."""
+"""Build Windows NSIS and portable releases with an audited GGML runtime (Python 3.11+)."""
 import argparse
 import hashlib
 import json
@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import tomllib
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,6 +29,9 @@ CUDA = {n.lower() for _, _, names in REDIST for n in names} | {"ggml-cuda.dll", 
 CRT = re.compile(r"(?:msvcp140(?:_[a-z0-9_]+)?|vcruntime140(?:_[a-z0-9_]+)?|concrt140)\.dll")
 CPU = re.compile(r"ggml-cpu(?:-[a-z0-9_-]+)?\.dll")
 CORE = {"transcribe.dll", "ggml.dll", "ggml-base.dll"}
+PORTABLE = "meetup.portable"
+BASE_LICENSES = {"licenses/meetup-MIT.txt", "licenses/transcribe-MIT.txt",
+                 "licenses/transcribe-third-party.md", "licenses/runtime-notice.txt"}
 
 
 def require(ok, message):
@@ -47,6 +51,21 @@ def run(args, cwd=ROOT, capture=False, **kwargs):
 
 def output(args, cwd=ROOT):
     return run(args, cwd=cwd, capture=True, encoding="utf-8", errors="replace").stdout
+
+
+def release_version():
+    tauri = json.loads((TAURI / "tauri.conf.json").read_text("utf-8"))["version"]
+    frontend = json.loads((ROOT / "package.json").read_text("utf-8"))["version"]
+    cargo = tomllib.loads((TAURI / "Cargo.toml").read_text("utf-8"))["package"]["version"]
+    require(tauri == frontend == cargo and re.fullmatch(r"\d+\.\d+\.\d+", tauri),
+            "Tauri, frontend and Cargo must share a version (major.minor.patch)")
+    return tauri
+
+
+def clean_revision():
+    require(not output(["git", "status", "--porcelain", "--untracked-files=no"]).strip(),
+            "Commit tracked release changes before packaging")
+    return output(["git", "rev-parse", "HEAD"]).strip()
 
 
 def current_sys():
@@ -175,7 +194,8 @@ def prepare(args, prefix, sys_dir, exe, out, full):
         "licenses/transcribe-MIT.txt": sys_dir / "LICENSE",
         "licenses/transcribe-third-party.md": sys_dir / "THIRD-PARTY-LICENSES.md",
         "licenses/runtime-notice.txt": ROOT / "scripts/windows-runtime-notice.txt",
-        "TESTER.txt": ROOT / "scripts/windows-tester.txt",
+        "TESTER.txt" if full else "README.txt": ROOT / "scripts" / (
+            "windows-tester.txt" if full else "windows-base.txt"),
     })
     if full:
         resources.update(cuda_files(args.cuda_archives, out / "nvidia-redistributables"))
@@ -195,6 +215,40 @@ def prepare(args, prefix, sys_dir, exe, out, full):
     return cfg, resources
 
 
+def verify_payload(app, expected, *, cuda_enabled=False, portable=False):
+    for dst, sha in expected.items():
+        f = app / dst
+        require(f.is_file() and digest(f) == sha, f"Release payload mismatch: {dst}")
+    require(not (app / "nvcuda.dll").exists() and not (app / "vulkan-1.dll").exists(),
+            "System driver/loader unexpectedly bundled")
+    require((app / PORTABLE).is_file() == portable, "Incorrect portable mode marker")
+    if not cuda_enabled:
+        require(not (app / "meetup-cuda-dlls.txt").exists()
+                and not {p.name.lower() for p in app.glob("*.dll")} & CUDA,
+                "Unexpected CUDA payload in CPU/Vulkan distribution")
+
+    # No model, profile or user data needed. Restrict DLL discovery to app and system.
+    clean_env = dict(os.environ, PATH=str(Path(os.environ["SystemRoot"]) / "System32"))
+
+    def probe(backend, codes):
+        proc = subprocess.run([app / "meetup.exe", f"--meetup-probe-{backend}"],
+                              cwd=app, env=clean_env, timeout=60, check=False)
+        require(proc.returncode in codes,
+                f"Unexpected {backend} probe status {proc.returncode}; expected {codes}")
+        return proc.returncode
+
+    result = {"base": probe("base", (0,)), "vulkan": probe("vulkan", (0, 29)),
+              "cuda": probe("cuda", (0, 22) if cuda_enabled else (20, 21))}
+    # Mutate only this disposable extraction, never the SDK or an installation.
+    if cuda_enabled:
+        (app / "ggml-cuda.dll").rename(app / "ggml-cuda.disabled")
+        result["missing_cuda_module"] = probe("cuda", (21,))
+    (app / "ggml-vulkan.dll").rename(app / "ggml-vulkan.disabled")
+    result["cpu_without_gpu_modules"] = probe("base", (0,))
+    result["vulkan_without_module"] = probe("vulkan", (29,))
+    return result
+
+
 def verify_installer(setup, expected, cuda_enabled):
     """Expand NSIS without installing. Prove the loader will see files beside the EXE."""
     seven = shutil.which("7z")
@@ -203,43 +257,58 @@ def verify_installer(setup, expected, cuda_enabled):
         run([seven, "x", "-y", "-bso0", "-bsp0", f"-o{temp}", setup])
         executables = list(Path(temp).rglob("meetup.exe"))
         require(len(executables) == 1, "Installer does not contain exactly one meetup.exe")
-        app = executables[0].parent
-        for dst, sha in expected.items():
-            f = app / dst
-            require(f.is_file() and digest(f) == sha, f"Installer payload mismatch: {dst}")
-        require(not (app / "nvcuda.dll").exists() and not (app / "vulkan-1.dll").exists(),
-                "System driver/loader unexpectedly bundled")
-        if not cuda_enabled:
-            require(not (app / "meetup-cuda-dlls.txt").exists()
-                    and not {p.name.lower() for p in app.glob("*.dll")} & CUDA,
-                    "Unexpected CUDA payload in base installer")
-        # No model, profile or user data needed. The child checks the registered CPU backend.
-        clean_env = dict(os.environ, PATH=str(Path(os.environ["SystemRoot"]) / "System32"))
-        run([executables[0], "--meetup-probe-base"], cwd=app, env=clean_env, timeout=60)
-        probe = subprocess.run([executables[0], "--meetup-probe-cuda"], cwd=app, env=clean_env,
-                               timeout=60, check=False)
-        expected_codes = (0, 22) if cuda_enabled else (20, 21)
-        require(probe.returncode in expected_codes,
-                f"Unexpected CUDA probe status {probe.returncode}; expected {expected_codes}")
-        # Mutate only this disposable extraction, never the SDK or an installation.
-        if cuda_enabled:
-            (app / "ggml-cuda.dll").rename(app / "ggml-cuda.disabled")
-            missing = subprocess.run([executables[0], "--meetup-probe-cuda"], cwd=app,
-                                     env=clean_env, timeout=60, check=False)
-            require(missing.returncode == 21, f"Missing CUDA module not rejected: {missing.returncode}")
-        (app / "ggml-vulkan.dll").rename(app / "ggml-vulkan.disabled")
-        run([executables[0], "--meetup-probe-base"], cwd=app, env=clean_env, timeout=60)
-        return probe.returncode
+        return verify_payload(executables[0].parent, expected, cuda_enabled=cuda_enabled)
+
+
+def portable_resources(exe, base, marker):
+    files = {"meetup.exe": exe, PORTABLE: marker,
+             "README.txt": ROOT / "scripts/windows-portable.txt"}
+    for name, source in base.items():
+        dll = name.lower()
+        if (dll in CORE or dll == "ggml-vulkan.dll" or CPU.fullmatch(dll) or CRT.fullmatch(dll)
+                or name in BASE_LICENSES):
+            files[name] = source
+        elif name != "README.txt":
+            raise ValueError(f"Unexpected resource in portable payload: {name}")
+    return files
+
+
+def payload_digests(files):
+    return {dst: digest(src) for dst, src in files.items()}
+
+
+def pack_portable(archive, files):
+    with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+        for dst, src in sorted(files.items()):
+            z.write(src, dst)
+    expected = payload_digests(files)
+    with tempfile.TemporaryDirectory(dir=archive.parent) as temp, zipfile.ZipFile(archive) as z:
+        require(sorted(z.namelist()) == sorted(expected), "Unexpected ZIP entries")
+        z.extractall(temp)
+        result = verify_payload(Path(temp), expected, portable=True)
+    return expected, result
+
+
+def record(artifact, expected, result):
+    sha = digest(artifact)
+    (artifact.parent / "SHA256SUMS.txt").write_text(f"{sha}  {artifact.name}\n", encoding="ascii")
+    (artifact.parent / "probe-result.json").write_text(json.dumps(result, indent=2), encoding="ascii")
+    (artifact.parent / "payload-sha256.json").write_text(json.dumps(expected, indent=2), encoding="utf-8")
+    print(f"{sha}  {artifact}", flush=True)
+    return f"{sha}  {artifact.name}\n"
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--edition", choices=["base", "cuda", "both"], default="both")
+    parser.add_argument("--edition", choices=["base", "cuda", "both"], default="both",
+                        help="base generates Vulkan NSIS and portable ZIP; cuda generates NVIDIA NSIS")
     parser.add_argument("--native-prefix", type=Path, default=TAURI / "target/native-dynamic/install")
     parser.add_argument("--cuda-archives", type=Path, default=TAURI / "target/cuda-13.5.1/archives")
     parser.add_argument("--crt-dir", type=Path, help="MSVC redistributable x64/Microsoft.VC*.CRT directory")
     args = parser.parse_args()
     require(os.name == "nt", "Use a Windows x64 build host")
+    version = release_version()
+    revision = clean_revision()
     if args.crt_dir is None:
         args.crt_dir = find_crt()
     prefix = args.native_prefix.resolve(strict=True)
@@ -253,29 +322,44 @@ def main():
     os.environ["CARGO_TARGET_DIR"] = str(target)
     run([pnpm, "tauri", "build", "--no-bundle", "--ci", *features])
     exe = target / "release/meetup.exe"
+    application_sha = digest(exe)
     native_src = current_sys()
     parent = TAURI / "target/windows-tester"
     parent.mkdir(parents=True, exist_ok=True)
     delivery = Path(tempfile.mkdtemp(prefix="build-", dir=parent))
+    sums = []
     for edition in (["base", "cuda"] if args.edition == "both" else [args.edition]):
         out = delivery / edition
         out.mkdir()
         cfg, files = prepare(args, prefix, native_src, exe, out, edition == "cuda")
         run([pnpm, "tauri", "bundle", "--ci", "--bundles", "nsis", "--no-binary-patching",
              "--config", cfg, *features])
-        candidates = list((target / "release/bundle/nsis").glob("*_x64-setup.exe"))
+        candidates = list((target / "release/bundle/nsis").glob(f"*_{version}_x64-setup.exe"))
         require(len(candidates) == 1, f"Expected one NSIS setup, found: {candidates}")
-        setup = out / f"meetup-windows-x64-{edition}-setup.exe"
+        label = "nvidia-cuda" if edition == "cuda" else "vulkan"
+        setup = out / f"meetup-{version}-windows-x64-{label}-setup.exe"
         shutil.copyfile(candidates[0], setup)
-        sha = digest(setup)
-        (out / "SHA256SUMS.txt").write_text(f"{sha}  {setup.name}\n", encoding="ascii")
-        expected = {dst: digest(src) for dst, src in {"meetup.exe": exe, **files}.items()}
-        status = verify_installer(setup, expected, edition == "cuda")
-        (out / "probe-result.json").write_text(json.dumps({"base": 0, "cuda": status, "cpu_without_gpu_modules": 0,
-                                                         "missing_cuda_module": 21 if edition == "cuda" else None}), encoding="ascii")
-        shutil.copyfile(ROOT / "scripts/windows-tester.txt", out / "TESTER.txt")
-        (out / "payload-sha256.json").write_text(json.dumps(expected, indent=2), encoding="utf-8")
-        print(f"{sha}  {setup}", flush=True)
+        expected = payload_digests({"meetup.exe": exe, **files})
+        require(expected["meetup.exe"] == application_sha, "Bundling changed the application binary")
+        result = verify_installer(setup, expected, edition == "cuda")
+        sums.append(record(setup, expected, result))
+        note = "TESTER.txt" if edition == "cuda" else "README.txt"
+        shutil.copyfile(files[note], out / note)
+
+        if edition == "base":
+            portable = delivery / "portable"
+            portable.mkdir()
+            marker = portable / PORTABLE
+            marker.touch(exist_ok=False)
+            archive = portable / f"meetup-{version}-windows-x64-vulkan-portable.zip"
+            archive_files = portable_resources(exe, files, marker)
+            expected, result = pack_portable(archive, archive_files)
+            sums.append(record(archive, expected, result))
+
+    require(clean_revision() == revision, "Commit changed during packaging; rebuild for the final commit")
+    (delivery / "SHA256SUMS.txt").write_text("".join(sums), encoding="ascii")
+    (delivery / "provenance.json").write_text(json.dumps({"version": version, "revision": revision,
+                                                          "application_sha256": application_sha}, indent=2), encoding="ascii")
 
 
 if __name__ == "__main__":

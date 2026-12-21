@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 spec = importlib.util.spec_from_file_location("windows_package", Path(__file__).resolve().parents[1] / "scripts/package-windows.py")
 package = importlib.util.module_from_spec(spec)
@@ -62,6 +63,33 @@ class RuntimeBoundaryTests(unittest.TestCase):
         with patch.object(package, "read_deps", side_effect=lambda p: deps.get(p.name, set())):
             with self.assertRaisesRegex(ValueError, "Unpackaged app dependency"):
                 package.audit(self.root / "meetup.exe", resources, self.root)
+
+    def test_portable_zip_contains_only_verified_base_and_local_mode_marker(self):
+        exe = self.root / "meetup.exe"
+        exe.write_bytes(b"fixture executable")
+        marker = self.root / package.PORTABLE
+        marker.touch()
+        resources = package.native_files(self.root, False)
+        path = self.root / "license.txt"
+        path.write_text("test notice", encoding="utf-8")
+        resources["licenses/runtime-notice.txt"] = path
+        portable = package.portable_resources(exe, resources, marker)
+        archive = self.root / "portable.zip"
+        with patch.object(package, "verify_payload", return_value={"base": 0}) as verify:
+            expected, result = package.pack_portable(archive, portable)
+        self.assertEqual(result, {"base": 0})
+        self.assertTrue(verify.call_args.kwargs["portable"])
+        self.assertEqual(set(expected), {"meetup.exe", "README.txt", package.PORTABLE, *resources})
+        with ZipFile(archive) as z:
+            self.assertEqual(z.read(package.PORTABLE), b"")
+            self.assertEqual(z.read("meetup.exe"), exe.read_bytes())
+            self.assertEqual(z.read("licenses/runtime-notice.txt"), b"test notice")
+
+    def test_portable_rejects_cuda_payload_and_user_data(self):
+        file = self.root / "fixture"
+        for name in ("ggml-cuda.dll", "licenses/NVIDIA-cuda.txt", "data/meetup.db", "../unexpected"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "Unexpected resource"):
+                package.portable_resources(file, {name: file}, file)
 
 
 if __name__ == "__main__":
